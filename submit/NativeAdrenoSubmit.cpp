@@ -6,8 +6,14 @@
 #include "AdrenoPM4.h"
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include <mach/mach_time.h>
 extern "C" uint64_t (*native_adreno_gpu_ticks)(void);
+extern "C" uint64_t pong_adreno_first_fence_irq_us(uint64_t from,uint64_t through);
 extern "C" uint64_t (*native_adreno_vm_now_us)(void);
+#if PONG_GUEST_22H374
+extern "C" bool thor_switcher_producer_active(uint64_t) __attribute__((weak_import));
+extern "C" void thor_switcher_gpu_fence_record(uint32_t, uint32_t, const uint64_t *) __attribute__((weak_import));
+#endif
 extern "C" volatile uint64_t native_adreno_explicit_sync_stats[3];
 extern "C" volatile uint64_t native_adreno_cache_batches[3];
 extern "C" volatile uint64_t native_adreno_host_batch_stats[4];
@@ -51,10 +57,52 @@ IOReturn NativeAdrenoSubmit::attach(NativeAdrenoVm *vm,NativeAdrenoRing *ring)
     if(attached_ || poisoned_ || vm_ || ring_)return kIOReturnBusy;
     if(!vm || !ring || vm->poisoned() || ring->poisoned())return kIOReturnBadArgument;
     vm_=vm;ring_=ring;attached_=true;stats_={};current_context_=UINT32_MAX;
+    retire_sweep_reads_=retire_sweep_slots_=0;
+    for(auto &timing:client_timing_)timing={};
     return kIOReturnSuccess;
 }
-IOReturn NativeAdrenoSubmit::release(Job &job)
+NativeAdrenoSubmit::ClientTiming *NativeAdrenoSubmit::clientTiming(uint32_t context,int32_t pid)
 {
+    if(context>=sizeof(client_timing_)/sizeof(client_timing_[0]))return nullptr;
+    ClientTiming &timing=client_timing_[context];
+    if(timing.pid!=pid){timing={};timing.pid=pid;}
+    return &timing;
+}
+void NativeAdrenoSubmit::reportClientTiming()
+{
+    for(unsigned slot=0;slot<sizeof(client_timing_)/sizeof(client_timing_[0]);++slot) {
+        ClientTiming &t=client_timing_[slot];
+        if(!t.publish.calls && !t.acquire.calls && !t.execute.calls && !t.missing_stamps)continue;
+        IOLog("[gpu phase] slot=%u pid=%d publish calls=%u maps=%u bytes=%llu total_us=%llu max_us=%llu "
+            "acquire calls=%u maps=%u bytes=%llu total_us=%llu max_us=%llu "
+            "hw=%u missing=%u queue_total_us=%llu queue_max_us=%llu gpu_total_us=%llu gpu_max_us=%llu\n",
+            slot,t.pid,t.publish.calls,t.publish.mappings,t.publish.bytes,t.publish.total_us,t.publish.max_us,
+            t.acquire.calls,t.acquire.mappings,t.acquire.bytes,t.acquire.total_us,t.acquire.max_us,
+            t.execute.calls,t.missing_stamps,t.queue.total_us,t.queue.max_us,t.execute.total_us,t.execute.max_us);
+        if(t.publish.largest_bytes || t.acquire.largest_bytes) {
+            IOLog("[gpu cache scope] slot=%u pid=%d publish_bytes=%llu publish_iova=%#llx publish_flags=%#x "
+                "acquire_bytes=%llu acquire_iova=%#llx acquire_flags=%#x\n",
+                slot,t.pid,t.publish.largest_bytes,t.publish.largest_iova,t.publish.largest_flags,
+                t.acquire.largest_bytes,t.acquire.largest_iova,t.acquire.largest_flags);
+        }
+        const PhaseTiming *phases[]={&t.publish,&t.acquire};
+        for(unsigned phase=0;phase<2;++phase) {
+            const auto &sample=phases[phase]->sample;
+            if(!sample.count)continue;
+            IOLog("[gpu cache sample] slot=%u pid=%d phase=%s maps=%u bytes=%llu large=%u\n",
+                slot,t.pid,phase?"acquire":"publish",sample.mappings,sample.bytes,sample.count);
+            for(unsigned i=0;i<sample.count && i<sizeof(sample.large)/sizeof(sample.large[0]);++i) {
+                const auto &mapping=sample.large[i];
+                IOLog("[gpu cache map] slot=%u pid=%d phase=%s index=%u iova=%#llx bytes=%llu flags=%#x\n",
+                    slot,t.pid,phase?"acquire":"publish",i,mapping.iova,mapping.bytes,mapping.flags);
+            }
+        }
+        t={};
+    }
+}
+IOReturn NativeAdrenoSubmit::release(Job &job,const char *origin,NativeAdrenoWaitTrace *trace)
+{
+    const uint64_t observed_us=native_adreno_vm_now_us?native_adreno_vm_now_us():0;
     IOReturn status=kIOReturnSuccess;
     for(size_t i=0;i<job.count;++i) {
         IOReturn retired=vm_->retireJobAfterCompletion(job.handles[i]);
@@ -68,35 +116,91 @@ IOReturn NativeAdrenoSubmit::release(Job &job)
     // Any new submit invalidates this record, as does a changed completion
     // or VA lease. Real fence observation/BO reference retirement stay per job.
     const unsigned context=job.queue/NativeAdrenoAbiMaxQueues;
+    ClientTiming *timing=clientTiming(context,job.pid);
     const uint32_t completed=ring_->completedFence();
     AcquiredWindow *acquired=context<16?&acquired_[context]:nullptr;
-    if(!acquired || !acquired->valid || acquired->completed!=completed ||
-       acquired->start!=job.window_start || acquired->bytes!=job.window_bytes) {
-        if(vm_->acquireImported(job.window_start,job.window_bytes))return poison();
+    const bool walk=!acquired || !acquired->valid || acquired->completed!=completed ||
+        acquired->start!=job.window_start || acquired->bytes!=job.window_bytes;
+    NativeAdrenoCacheWork work{};
+    if(context==0 && timing && timing->acquire.calls==511)work.sample=&timing->acquire.sample;
+    if(walk) {
+        if(vm_->acquireImported(job.window_start,job.window_bytes,timing?&work:nullptr))return poison();
         native_adreno_acquire_batches[0]++;
         if(acquired)*acquired={job.window_start,job.window_bytes,completed,true};
     } else native_adreno_acquire_batches[1]++;
     const uint64_t now=native_adreno_vm_now_us?native_adreno_vm_now_us():0;
     const uint64_t acquire_us=now>=acquire_began?now-acquire_began:0;
     uint64_t start=0,end=0;
+    // The CP timeline retains only 64 untagged slots. A newer sequence
+    // mapping to the same slot would otherwise be attributed to this fence.
+    const bool stamps=uint32_t(ring_->lastSubmitted() - job.fence) < 64 &&
+        ring_->timeline(job.fence,&start,&end);
+    // Reject old/missing CP stamps rather than substituting a CPU duration.
+    const bool timed=stamps && job.submit_tick && start>=job.submit_tick && end>start;
+    const uint64_t queue=timed?(start-job.submit_tick)*10/192:0;
+    const uint64_t execute=timed?(end-start)*10/192:0;
+    if(timing) {
+        if(walk)timing->acquire.add(acquire_us,work);
+        if(timed){timing->queue.add(queue);timing->execute.add(execute);}
+        else ++timing->missing_stamps;
+    }
     if(job.submit_us && now>=job.submit_us && now-job.submit_us>=33000) {
         if(now-slow_window_>=1000000){slow_window_=now;slow_logged_=0;}
         if(slow_logged_<8) {
             ++slow_logged_;
-            const bool stamps=ring_->timeline(job.fence,&start,&end);
             const uint64_t tick=native_adreno_gpu_ticks?native_adreno_gpu_ticks():0;
-            // The A730 CP counter is19.2MHz. Zero means unavailable;
-            // never substitute CPU elapsed time for a GPU execution stamp.
-            const uint64_t queue=stamps && start>=job.submit_tick && job.submit_tick?(start-job.submit_tick)*10/192:0;
-            const uint64_t execute=stamps?(end-start)*10/192:0;
-            const uint64_t retire=stamps && tick>=end?(tick-end)*10/192:0;
+            const uint64_t retire=timed && tick>=end?(tick-end)*10/192:0;
             IOLog("[gpu slow] pid=%d role=%d priority=%d fence=%u prior_pid=%d total_us=%llu cpu_sync_us=%llu acquire_us=%llu queue_us=%llu gpu_us=%llu retire_us=%llu stamps=%u rptr=%u admitted_yields=%llu\n",
                 job.pid,job.role,job.priority,job.fence,job.preceding_pid,(unsigned long long)(now-job.submit_us),
                 (unsigned long long)job.sync_us,(unsigned long long)acquire_us,(unsigned long long)queue,(unsigned long long)execute,(unsigned long long)retire,
-                stamps?1:0,ring_->readPointer(),(unsigned long long)admission_yields_);
+                timed?1:0,ring_->readPointer(),(unsigned long long)admission_yields_);
+            // GPU and host clocks have distinct epochs. Translate the CP end
+            // using the sampled GPU-to-host elapsed time, and match only an
+            // IRQ timestamp bounded by CP end and authoritative observation.
+            const uint64_t paired_us=native_adreno_vm_now_us?native_adreno_vm_now_us():0;
+            const uint64_t cp_end_us=retire && paired_us>=retire?paired_us-retire:0;
+            const uint64_t irq_us=pong_adreno_first_fence_irq_us(cp_end_us,observed_us);
+            IOLog("[gpu retire detail] fence=%u via=%s handles=%zu cp_end_us=%llu first_irq_us=%llu observed_us=%llu refs_us=%llu acquire_us=%llu\n",
+                job.fence,origin,job.count,(unsigned long long)cp_end_us,(unsigned long long)irq_us,
+                (unsigned long long)observed_us,
+                (unsigned long long)(acquire_began-observed_us),(unsigned long long)acquire_us);
         }
     }
-    (void)ring_->timeline(job.fence,&start,&end);
+#if PONG_GUEST_22H374
+    if (&thor_switcher_producer_active && &thor_switcher_gpu_fence_record && job.pid > 0 &&
+        thor_switcher_producer_active(mach_absolute_time())) {
+        uint64_t cpStart=0, cpEnd=0, irqCandidate=0;
+        if (timed && native_adreno_gpu_ticks && native_adreno_vm_now_us) {
+            const uint64_t before=native_adreno_vm_now_us();
+            const uint64_t sampled=native_adreno_gpu_ticks();
+            const uint64_t after=native_adreno_vm_now_us();
+            // Translate from the CP epoch using a tightly paired host sample.
+            // The IRQ has no fence ID and is only a candidate in this interval.
+            if (sampled >= end && after >= before && after - before <= 100) {
+                const uint64_t host=before + (after - before) / 2;
+                const uint64_t age=(sampled - end) / 192 * 10 + (sampled - end) % 192 * 10 / 192;
+                if (host > age && host - age <= observed_us &&
+                    host - age >= execute && host - age - execute >= job.submit_us) {
+                    cpEnd=host - age;
+                    cpStart=cpEnd - execute;
+                    irqCandidate=pong_adreno_first_fence_irq_us(cpEnd,observed_us);
+                }
+            }
+        }
+        if (trace) {
+            trace->cp_end_est_us = cpEnd;
+            trace->irq_candidate_us = irqCandidate;
+        }
+        const uint64_t timing[]={job.submit_us,cpStart,cpEnd,irqCandidate,observed_us,now,
+            queue,execute,acquire_us};
+        thor_switcher_gpu_fence_record(static_cast<uint32_t>(job.pid),job.fence,timing);
+    }
+#endif
+    if (trace) {
+        trace->submit_us = job.submit_us;
+        trace->acquire_begin_us = acquire_began;
+        trace->acquire_end_us = now;
+    }
     gpuTraceEvent(GpuTraceRetire,job.pid,job.fence,job.queue,0,job.submit_us,start,end,end>start,0);
     job={};return kIOReturnSuccess;
 }
@@ -120,26 +224,45 @@ size_t NativeAdrenoSubmit::outstanding() const
     size_t count=0;for(const auto &job:jobs_)if(job.active)++count;return count;
 }
 IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size_t count,
-    uint32_t queue,uint32_t *fence,uint64_t window_start,uint64_t window_bytes)
+    uint32_t queue,uint32_t *fence,uint64_t window_start,uint64_t window_bytes,
+    NativeAdrenoSubmitReject *rejection)
 {
-    if(!fence)return kIOReturnBadArgument;*fence=0;
+    const auto reject = [rejection](const char *check, IOReturn status,
+        size_t index=SIZE_MAX, size_t mappingBytes=0) {
+        if (rejection) *rejection={check,index,mappingBytes};
+        return status;
+    };
+    if(!fence)return reject("fence-output",kIOReturnBadArgument);
+    *fence=0;
     if(!attached_ || poisoned_)return kIOReturnNotReady;
-    if(!buffers || !count || count>SubmitMaxBuffers)return kIOReturnBadArgument;
-    if(window_bytes && window_start>UINT64_MAX-window_bytes)return kIOReturnBadArgument;
+    if(!buffers || !count || count>SubmitMaxBuffers)
+        return reject("internal-count",kIOReturnBadArgument);
+    if(window_bytes && window_start>UINT64_MAX-window_bytes)
+        return reject("window-overflow",kIOReturnBadArgument);
     /* Every buffer is validated against the live VM before any reference. */
     uint64_t *handles=scratch_handles_;size_t handle_count=0;
     uint32_t *words=scratch_words_;size_t word_count=0;
     for(size_t i=0;i<count;++i) {
         const NativeAdrenoSubmitBuffer &buffer=buffers[i];
-        if(!buffer.handle || !buffer.bytes || (buffer.bytes&3) || buffer.bytes>SubmitMaxIbBytes)
-            return kIOReturnBadArgument;
+        if(!buffer.handle)return reject("vm-handle-zero",kIOReturnBadArgument,i);
+        if(!buffer.bytes || (buffer.bytes&3))
+            return reject("ib-alignment",kIOReturnBadArgument,i);
+        if(buffer.bytes>SubmitMaxIbBytes)
+            return reject("ib-size-limit",kIOReturnBadArgument,i);
         uint64_t iova=0;size_t bytes=0;unsigned permissions=0;
         IOReturn status=vm_->describe(buffer.handle,&iova,&bytes,&permissions);
-        if(status)return status;
+        if(status)return reject("vm-describe",status,i);
         if(window_bytes && (iova<window_start || iova-window_start>=window_bytes ||
-            bytes>window_bytes-(iova-window_start)))return kIOReturnBadArgument;
-        if(!(permissions&ArmSmmu4KRead) || buffer.iova<iova ||
-            buffer.iova-iova>bytes || buffer.bytes>bytes-(buffer.iova-iova))return kIOReturnBadArgument;
+            bytes>window_bytes-(iova-window_start)))
+            return reject("vm-aperture",kIOReturnBadArgument,i,bytes);
+        if(!(permissions&ArmSmmu4KRead))
+            return reject("vm-read-permission",kIOReturnBadArgument,i,bytes);
+        if(buffer.iova<iova)
+            return reject("ib-before-map",kIOReturnBadArgument,i,bytes);
+        if(buffer.iova-iova>bytes)
+            return reject("ib-start-past-map",kIOReturnBadArgument,i,bytes);
+        if(buffer.bytes>bytes-(buffer.iova-iova))
+            return reject("ib-end-past-map",kIOReturnBadArgument,i,bytes);
         uint32_t header=0;
         if(AdrenoPM4Type7(SubmitIndirectBuffer,SubmitIbWords,&header)!=AdrenoPM4Success)
             return poison();
@@ -152,7 +275,7 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         if(!known)handles[handle_count++]=buffer.handle;
     }
     IOReturn swept=retireCompleted();
-    if(swept)return swept;
+    if(swept)return reject("retire-prior",swept);
     // Single-ring admission, not fabricated A740 hardware preemption.
     // Bound low-priority work already ahead of visible UI. FIFO and real
     // fences of every accepted submission stay unchanged.
@@ -169,8 +292,11 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
     for(size_t i=0;i<handle_count;++i) {
         IOReturn status=vm_->holdJob(handles[i]);
         if(status) {
+            const uint64_t refused=handles[i];
             while(i) {vm_->retireJobAfterCompletion(handles[--i]);++stats_.references_retired;}
-            return status;
+            for(size_t record=0;record<count;++record)
+                if(buffers[record].handle==refused)return reject("vm-hold",status,record);
+            return reject("vm-hold",status);
         }
         ++stats_.references_held;
     }
@@ -220,7 +346,16 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
     /* Only this client's IOVA window can be referenced by its validated
      * command buffers. Maintaining every other process's IOSurfaces here
      * was both expensive and outside this submission's ownership handoff. */
-    IOReturn status=vm_->publishMapped(window_start,window_bytes);
+    ClientTiming *timing=clientTiming(cache_context,next_pid_);
+    NativeAdrenoCacheWork work{};
+    // One exact cache-maintenance set per phase in each compositor timing window.
+    if(cache_context==0 && timing && timing->publish.calls==511)work.sample=&timing->publish.sample;
+    const uint64_t publish_began=timing && native_adreno_vm_now_us?native_adreno_vm_now_us():0;
+    IOReturn status=vm_->publishMapped(window_start,window_bytes,timing?&work:nullptr);
+    if(!status && timing) {
+        const uint64_t now=native_adreno_vm_now_us?native_adreno_vm_now_us():0;
+        timing->publish.add(now>=publish_began?now-publish_began:0,work);
+    }
     if(!status && sample) {
         (void)vm_->sampleWord(buffers[0].iova,&ignored,&after);
         native_adreno_coherence[0]=native_adreno_coherence[0]+1;
@@ -237,7 +372,7 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
     // The existing fence-timeout recovery still invalidates the context.
     if(status) {
         for(size_t i=0;i<handle_count;++i) {vm_->retireJobAfterCompletion(handles[i]);++stats_.references_retired;}
-        return status;
+        return reject("vm-publish",status);
     }
     {
         const uint32_t slot=native_adreno_ib_log_count&3;uint32_t head[28];
@@ -271,7 +406,7 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
             return poison();
         }
         while(handle_count) {vm_->retireJobAfterCompletion(handles[--handle_count]);++stats_.references_retired;}
-        return status;
+        return reject("ring-submit",status);
     }
     for(size_t i=0;i<handle_count;++i)job->handles[i]=handles[i];
     job->count=handle_count;job->fence=value;job->queue=queue;job->active=true;
@@ -283,6 +418,7 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
     gpuTraceEvent(GpuTraceSubmit,job->pid,value,queue,0,job->priority,job->role,0,stats_.peak_jobs,context,job->submit_us,handle_count);
     ++stats_.submissions;
     if(!(stats_.submissions&1023u)) {
+        reportClientTiming();
         IOLog("[gpu host sync] calls=%llu MiB=%llu total_us=%llu completion-acquire=active-opt-in\n",
             (unsigned long long)native_adreno_explicit_sync_stats[0],(unsigned long long)(native_adreno_explicit_sync_stats[1]>>20),
             (unsigned long long)native_adreno_explicit_sync_stats[2]);
@@ -296,6 +432,9 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
             (unsigned long long)native_adreno_cache_batches[0],(unsigned long long)native_adreno_cache_batches[1],
             (unsigned long long)native_adreno_cache_batches[2]);
         IOLog("[gpu acquire] handoffs=%u duplicate-retirements-skipped=%u\n",native_adreno_acquire_batches[0],native_adreno_acquire_batches[1]);
+        IOLog("PONG GPU SWEEP V167: fence_reads=%llu active_slots=%llu\n",
+            static_cast<unsigned long long>(retire_sweep_reads_),
+            static_cast<unsigned long long>(retire_sweep_slots_));
         IOLog("[gpu host batches] calls=%llu ranges=%llu entries=%llu total_us=%llu\n",
             (unsigned long long)native_adreno_host_batch_stats[0],(unsigned long long)native_adreno_host_batch_stats[1],
             (unsigned long long)native_adreno_host_batch_stats[2],(unsigned long long)native_adreno_host_batch_stats[3]);
@@ -350,7 +489,7 @@ IOReturn NativeAdrenoSubmit::wait(uint32_t fence,const NativeAdrenoRingClock *cl
         native_adreno_fence_wait[4]=ring_->lastSubmitted();native_adreno_fence_wait[5]=ring_->completedFence();
         return kIOReturnTimeout;
     }
-    IOReturn status=release(*job);
+    IOReturn status=release(*job,"wait",clock ? clock->wait_trace : nullptr);
     if(status)return status;
     ++stats_.completed;
     return kIOReturnSuccess;
@@ -380,12 +519,27 @@ IOReturn NativeAdrenoSubmit::waitRange(uint32_t first,uint32_t count,const Nativ
 IOReturn NativeAdrenoSubmit::retireCompleted()
 {
     if(!attached_ || poisoned_)return kIOReturnNotReady;
+    uint32_t oldest=0;
+    size_t active=0;
+    for(const auto &job:jobs_) {
+        if(!job.active || !job.fence)continue;
+        ++active;
+        if(!oldest || job.fence<oldest)oldest=job.fence;
+    }
+    if(!oldest)return kIOReturnSuccess;
+
+    // A single CP timestamp read covers every earlier fence on this ring.
+    // Keep that watermark fixed while releasing jobs and performing cache
+    // acquire. New completions need their own authoritative observation.
+    uint32_t completed=0;
+    const auto state=ring_->wait(oldest,nullptr,0,&completed);
+    ++retire_sweep_reads_;
+    retire_sweep_slots_+=active;
+    if(state==NativeAdrenoRingFencePoisoned)return poison();
+    if(state!=NativeAdrenoRingFenceComplete)return kIOReturnSuccess;
     for(auto &job:jobs_) {
-        if(!job.active)continue;
-        const NativeAdrenoRingFence state=ring_->observeFence(job.fence,nullptr,0,nullptr);
-        if(state==NativeAdrenoRingFencePoisoned)return poison();
-        if(state!=NativeAdrenoRingFenceComplete)continue;
-        const IOReturn status=release(job);
+        if(!job.active || !job.fence || job.fence>completed)continue;
+        const IOReturn status=release(job,"sweep");
         if(status)return status;
         ++stats_.completed;
     }

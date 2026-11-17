@@ -14,6 +14,9 @@ extern "C" volatile uint32_t native_adreno_import_stage;
  * 1 alive, 2 released, 3 free refused. */
 extern "C" {volatile uint64_t native_adreno_import_live[3+8*4];}
 extern "C" int proc_selfpid(void);
+#if PONG_GUEST_22H374
+extern "C" void proc_selfname(char *,int);
+#endif
 extern "C" {volatile uint64_t native_adreno_explicit_sync_stats[3];}
 extern "C" {volatile uint64_t native_adreno_host_batch_stats[4];}
 static unsigned gImportNext;
@@ -63,7 +66,7 @@ void NativeAdrenoUserClient::clear(Entry &entry)
     index_.erase(entry.handle);
     const size_t index=entry.slot;if(index<free_hint_)free_hint_=index;
     entry.handle=0;entry.mapped=0;entry.iova=0;entry.host_address=0;entry.used=false;
-    entry.mapped_state=false;entry.unreleasable=false;entry.imported=false;entry.metadata_bytes=0;
+    entry.mapped_state=false;entry.gpu_map_attempted=false;entry.unreleasable=false;entry.imported=false;entry.metadata_bytes=0;
     entry.token=0;entry.mapping_leases=0;
 }
 NativeAdrenoUserClient::Entry *NativeAdrenoUserClient::free()
@@ -129,6 +132,14 @@ IOReturn NativeAdrenoUserClient::setScope(uint32_t queue_base,uint64_t window_st
 bool NativeAdrenoUserClient::ownRangeOutstanding() const
 {
     return (scoped_ || used_) && submit_->rangeOutstanding(queue_base_,NativeAdrenoAbiMaxQueues);
+}
+bool NativeAdrenoUserClient::canFreeUnmappedSystemBo(uint64_t handle)
+{
+    const Entry *entry=find(handle);
+    return entry && entry->memory.system() && !entry->memory.pooled() &&
+        !entry->gpu_map_attempted && !entry->mapped_state &&
+        !entry->memory.deviceReferences() && !entry->memory.quarantined() &&
+        !entry->unreleasable && !entry->mapping_leases;
 }
 IOReturn NativeAdrenoUserClient::close()
 {
@@ -242,7 +253,7 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request,void *task,
-    NativeAdrenoAbiBoAllocReply *reply)
+    NativeAdrenoAbiBoAllocReply *reply,NativeAdrenoTaskPages *prepared,IOReturn preparation)
 {
     if(!request || !reply)return kIOReturnBadArgument;reply->handle=0;
     if(!open_)return kIOReturnNotReady;
@@ -252,10 +263,19 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
         noteImport(kIOReturnBadArgument,1,request->bytes,request->address);
         return kIOReturnBadArgument;
     }
+    if(prepared) {
+        NativeAdrenoMemory::recordTaskPreparation(*prepared);
+        if(preparation) {
+            noteImport(preparation,prepared->stage,request->bytes,request->address);
+            return preparation;
+        }
+        if(prepared->bytes!=request->bytes)return kIOReturnBadArgument;
+    }
     if(!next_handle_)return kIOReturnNoResources; // Never reuse a wrapped handle.
     Entry *entry=free();
     if(!entry) {noteImport(kIOReturnNoResources,2,request->bytes,request->address);return kIOReturnNoResources;}
-    const IOReturn status=entry->memory.importTask(task,request->address,(size_t)request->bytes,output_bits_,(size_t)request->bytes);
+    const IOReturn status=prepared?entry->memory.adoptTaskPages(prepared):
+        entry->memory.importTask(task,request->address,(size_t)request->bytes,output_bits_,(size_t)request->bytes);
     if(status) {
         noteImport(status,native_adreno_import_stage,request->bytes,request->address);
         clear(*entry);
@@ -273,6 +293,23 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
         native_adreno_import_live[slot+2]=entry->handle;native_adreno_import_live[slot+3]=1;
     }
     return kIOReturnSuccess;
+}
+static void reportFullscreenImport(uint64_t handle,uint64_t host,uint64_t iova,size_t bytes,
+    unsigned method,bool exact)
+{
+    constexpr size_t paddedSurfaceBytes=5888u*3200u;
+    constexpr size_t packedSurfaceBytes=5760u*3200u;
+    if(bytes!=paddedSurfaceBytes && bytes!=packedSurfaceBytes)return;
+    const bool enroll=method!=NativeAdrenoMethodBoMap;
+    // Independent caps keep one size or mapped/enrolled state from hiding the other.
+    static unsigned reported[2][2];
+    auto *counter=&reported[enroll][bytes==paddedSurfaceBytes];
+    if(__atomic_load_n(counter,__ATOMIC_RELAXED)>=24 ||
+       __atomic_fetch_add(counter,1,__ATOMIC_RELAXED)>=24)return;
+    IOLog("%s: pid=%d handle=%llu host=%#llx iova=%#llx bytes=%zu exact=%d ABI=%u method=%u\n",
+        enroll?"PONG GPU FULLSCREEN ENROLL":"PONG GPU LARGE IMPORT",proc_selfpid(),
+        (unsigned long long)handle,(unsigned long long)host,(unsigned long long)iova,bytes,
+        enroll?int(exact):-1,unsigned(NativeAdrenoAbiVersion),method);
 }
 IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
     NativeAdrenoAbiBoMapReply *reply)
@@ -305,6 +342,9 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
     /* Only memory the GPU never writes is mapped coherent: sysmem passes written through write-back inner-shareable mappings stopped
      * the GPU inside its end-of-pass cache clean (BR and BV idle at the clean events), while non-coherent mappings never did. */
     const bool coherent=entry->memory.imported() && native_adreno_io_coherent && !(permissions&2u);
+    // Once the GPU map path can mutate leaves, keep subsequent frees on
+    // the conservative path, including failed map/unmap attempts.
+    entry->gpu_map_attempted=true;
     const IOReturn status=vm_->map(&entry->memory,0,request->iova,permissions,
         coherent?1u:request->writeback,coherent?3u:request->shareability,&handle);
     if(status)return status;
@@ -312,6 +352,8 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
     if(end>window_peak_)window_peak_=end;
     if(window_bytes_ && window_peak_>window_start_)clientStats(queue_base_,window_bytes_)[5]=(uint32_t)((window_peak_-window_start_)>>20);
     reply->iova=request->iova;
+    if(entry->imported)reportFullscreenImport(entry->handle,entry->host_address,entry->iova,
+        entry->memory.bytes(),NativeAdrenoMethodBoMap,false);
     return kIOReturnSuccess;
 }
 static void noteFreeRefused(bool imported,uint64_t handle,IOReturn status)
@@ -349,6 +391,28 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
 {
     return submitRecords(request,NativeAdrenoAbiMaxBuffers,reply,clock);
 }
+/* Keep a bounded log for backboardd even when switcher telemetry was not armed.
+ * Handles are connection-local tokens. No GPU addresses or command data are logged. */
+static void reportBadSubmit(uint32_t method,const char *check,uint64_t queue,uint32_t count,
+    size_t index=SIZE_MAX,const NativeAdrenoAbiSubmitBuffer *wire=nullptr,size_t mappingBytes=0)
+{
+#if PONG_GUEST_22H374
+    char name[32]{};
+    proc_selfname(name,sizeof(name));
+    if(strcmp(name,"backboardd"))return;
+    static unsigned reports;
+    unsigned used=__atomic_load_n(&reports,__ATOMIC_RELAXED);
+    do {
+        if(used>=16)return;
+    } while(!__atomic_compare_exchange_n(&reports,&used,used+1,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED));
+    IOLog("PONG GPU SUBMIT REJECT V160: pid=%d method=%u queue=%llu count=%u check=%s ib=%d handle=%llu bytes=%llu mapping_bytes=%llu\n",
+        proc_selfpid(),method,(unsigned long long)queue,count,check,index==SIZE_MAX?-1:(int)index,
+        (unsigned long long)(wire?wire->handle:0),(unsigned long long)(wire?wire->bytes:0),
+        (unsigned long long)mappingBytes);
+#else
+    (void)method;(void)check;(void)queue;(void)count;(void)index;(void)wire;(void)mappingBytes;
+#endif
+}
 IOReturn NativeAdrenoUserClient::submitRecords(const void *input,uint32_t capacity,
     NativeAdrenoAbiSubmitReply *reply,const NativeAdrenoRingClock *clock)
 {
@@ -358,32 +422,50 @@ IOReturn NativeAdrenoUserClient::submitRecords(const void *input,uint32_t capaci
     memcpy(&header,input,sizeof(header));
     const auto *request=&header;
     if(!open_)return kIOReturnNotReady;
-    if(capacity>NativeAdrenoAbiMaxBatchBuffers || !request->buffer_count || request->buffer_count>capacity ||
-        request->reserved)return kIOReturnBadArgument;
-    if(request->queue>=NativeAdrenoAbiMaxQueues || !queues_[request->queue].active)
-        return kIOReturnBadArgument;
+    const auto reject = [capacity,request](const char *check, IOReturn status=kIOReturnBadArgument,
+        size_t index=SIZE_MAX, const NativeAdrenoAbiSubmitBuffer *wire=nullptr, size_t mappingBytes=0) {
+        if(status==kIOReturnBadArgument)
+            reportBadSubmit(capacity==NativeAdrenoAbiMaxBatchBuffers?NativeAdrenoMethodSubmitBatch:
+                NativeAdrenoMethodSubmit,check,request->queue,request->buffer_count,index,wire,mappingBytes);
+        return status;
+    };
+    if(capacity>NativeAdrenoAbiMaxBatchBuffers || !request->buffer_count || request->buffer_count>capacity)
+        return reject("wire-count");
+    if(request->reserved)return reject("wire-reserved");
+    if(request->queue>=NativeAdrenoAbiMaxQueues)return reject("queue-index");
+    if(!queues_[request->queue].active)return reject("queue-inactive");
     if(request->wait_fence) {
-        if(!clock)return kIOReturnBadArgument;
+        if(!clock)return reject("wait-clock");
         const uint32_t wait_us=request->wait_timeout_ns==0?0:
             (request->wait_timeout_ns>UINT64_C(0xffffffff)*1000u?0xffffffffu:
             (uint32_t)(request->wait_timeout_ns/1000));
         const IOReturn waited=submit_->observeFence((uint32_t)request->wait_fence,clock,wait_us);
-        if(waited)return waited;
+        if(waited)return reject("wait-fence",waited);
     }
     NativeAdrenoSubmitBuffer *buffers=submit_buffers_;
     for(uint32_t i=0;i<request->buffer_count;++i) {
         NativeAdrenoAbiSubmitBuffer wire{};
         memcpy(&wire,static_cast<const uint8_t *>(input)+sizeof(header)+i*sizeof(wire),sizeof(wire));
-        if(!wire.bytes || (wire.bytes&3))return kIOReturnBadArgument;
+        if(!wire.bytes || (wire.bytes&3))return reject("wire-length",kIOReturnBadArgument,i,&wire);
         Entry *entry=find(wire.handle);
-        if(!entry || !entry->mapped_state)return kIOReturnBadArgument;
+        if(!entry)return reject("wire-handle-missing",kIOReturnBadArgument,i,&wire);
+        if(!entry->mapped_state)return reject("wire-handle-unmapped",kIOReturnBadArgument,i,&wire);
         buffers[i]={entry->mapped,wire.iova,(size_t)wire.bytes};
     }
     uint32_t fence=0;
     used_=true;
     submit_->nextPriority(submitPriority(),proc_selfpid(),proc_get_effective_task_policy(current_task(),IMP_TASK_POLICY_ROLE));
+    NativeAdrenoSubmitReject failure;
     const IOReturn status=submit_->submit(buffers,request->buffer_count,
-        queue_base_+static_cast<uint32_t>(request->queue),&fence,window_start_,window_bytes_);
+        queue_base_+static_cast<uint32_t>(request->queue),&fence,window_start_,window_bytes_,&failure);
+    if(status==kIOReturnBadArgument) {
+        NativeAdrenoAbiSubmitBuffer wire{};
+        const bool hasRecord=failure.index<request->buffer_count;
+        if(hasRecord)
+            memcpy(&wire,static_cast<const uint8_t *>(input)+sizeof(header)+failure.index*sizeof(wire),sizeof(wire));
+        return reject(failure.check?failure.check:"submit-unclassified",status,
+            failure.index,hasRecord?&wire:nullptr,failure.mappingBytes);
+    }
     if(status)return status;
     reply->fence=fence;
     return kIOReturnSuccess;
@@ -418,8 +500,14 @@ IOReturn NativeAdrenoUserClient::syncHostRange(const NativeAdrenoAbiSyncHostRang
         const IOReturn status=r->after==1?e->memory.acquireDeviceWrites(0,e->memory.bytes()):
             e->memory.publishForDevice(0,e->memory.bytes(),true,true);
         if(status)return status;
-        if(r->after!=1)e->memory.useExplicitSync(r->after==2);
-        if(e->host_address==r->address && e->memory.bytes()==r->bytes)completeRange=true;
+        const bool exact=e->host_address==r->address && e->memory.bytes()==r->bytes;
+        if(r->after!=1) {
+            const bool enroll=r->after==2 && !e->memory.explicitAcquire();
+            e->memory.useExplicitSync(r->after==2);
+            if(enroll)reportFullscreenImport(e->handle,e->host_address,e->iova,
+                e->memory.bytes(),NativeAdrenoMethodSyncHostRange,exact);
+        }
+        if(exact)completeRange=true;
         matched=true;maintained+=e->memory.bytes();
     }
     if(!matched)return kIOReturnNotFound;
@@ -463,7 +551,12 @@ IOReturn NativeAdrenoUserClient::syncHostBatch(const NativeAdrenoAbiSyncHostBatc
         const IOReturn status=r->after==1?e->memory.acquireDeviceWrites(0,e->memory.bytes()):
             e->memory.publishForDevice(0,e->memory.bytes(),true,true);
         if(status)return status;
-        if(r->after!=1)e->memory.useExplicitSync(r->after==2);
+        if(r->after!=1) {
+            const bool enroll=r->after==2 && !e->memory.explicitAcquire();
+            e->memory.useExplicitSync(r->after==2);
+            if(enroll)reportFullscreenImport(e->handle,e->host_address,e->iova,
+                e->memory.bytes(),NativeAdrenoMethodSyncHostBatch,exact!=0);
+        }
         result.covered|=exact;result.bytes+=e->memory.bytes();++entries;
     }
     const uint64_t now=native_adreno_vm_now_us?native_adreno_vm_now_us():0;
@@ -595,8 +688,16 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
     Tally tally(method,&tally_result,clock);
     const size_t expected_in=inputSize(method),expected_out=outputSize(method);
     if(expected_in==SIZE_MAX || expected_out==SIZE_MAX)return kIOReturnUnsupported;
-    if(input_size!=expected_in || output_size!=expected_out)return kIOReturnBadArgument;
-    if((expected_in && !input) || (expected_out && !output))return kIOReturnBadArgument;
+    if(input_size!=expected_in || output_size!=expected_out) {
+        if(method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitBatch)
+            reportBadSubmit(method,input_size!=expected_in?"input-size":"output-size",UINT64_MAX,0);
+        return kIOReturnBadArgument;
+    }
+    if((expected_in && !input) || (expected_out && !output)) {
+        if(method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitBatch)
+            reportBadSubmit(method,!input?"input-null":"output-null",UINT64_MAX,0);
+        return kIOReturnBadArgument;
+    }
     IOReturn status=kIOReturnSuccess;
     switch(method) {
     case NativeAdrenoMethodSyncHostBatch: {
