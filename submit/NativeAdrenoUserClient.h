@@ -91,7 +91,7 @@ public:
     /* Highest end address (exclusive) any mapping of this client has reached, 0 before the first. */
     uint64_t windowPeak() const {return window_peak_;}
     /* Whether any job is unobserved in the range this client owns (never, while it owns none). */
-    bool ownRangeOutstanding() const;
+    bool ownRangeOutstanding(uint32_t *oldest=nullptr) const;
     // With the device gate held, only a private, never-mapped system BO
     // can bypass the client-wide drain.
     bool canFreeUnmappedSystemBo(uint64_t handle);

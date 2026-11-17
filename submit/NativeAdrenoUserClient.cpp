@@ -129,9 +129,11 @@ IOReturn NativeAdrenoUserClient::setScope(uint32_t queue_base,uint64_t window_st
     queue_base_=queue_base;scoped_=true;window_start_=window_start;window_bytes_=window_bytes;window_peak_=0;
     return kIOReturnSuccess;
 }
-bool NativeAdrenoUserClient::ownRangeOutstanding() const
+bool NativeAdrenoUserClient::ownRangeOutstanding(uint32_t *oldest) const
 {
-    return (scoped_ || used_) && submit_->rangeOutstanding(queue_base_,NativeAdrenoAbiMaxQueues);
+    if(scoped_ || used_)return submit_->rangeOutstanding(queue_base_,NativeAdrenoAbiMaxQueues,oldest);
+    if(oldest)*oldest=0;
+    return false;
 }
 bool NativeAdrenoUserClient::canFreeUnmappedSystemBo(uint64_t handle)
 {

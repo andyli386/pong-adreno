@@ -214,10 +214,17 @@ bool NativeAdrenoSubmit::queueOutstanding(uint32_t queue) const
 {
     return rangeOutstanding(queue,1);
 }
-bool NativeAdrenoSubmit::rangeOutstanding(uint32_t first,uint32_t count) const
+bool NativeAdrenoSubmit::rangeOutstanding(uint32_t first,uint32_t count,uint32_t *oldest) const
 {
-    for(const auto &job:jobs_)if(job.active && job.queue-first<count)return true;
-    return false;
+    if(oldest)*oldest=0;
+    bool found=false;
+    for(const auto &job:jobs_) {
+        if(!job.active || job.queue-first>=count)continue;
+        if(!oldest)return true;
+        if(job.fence && (!*oldest || job.fence-*oldest>0x80000000u))*oldest=job.fence;
+        found=true;
+    }
+    return found;
 }
 size_t NativeAdrenoSubmit::outstanding() const
 {

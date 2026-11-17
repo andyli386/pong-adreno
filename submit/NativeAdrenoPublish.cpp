@@ -585,7 +585,7 @@ struct BoTiming {
     Receipts *receipts=nullptr;
     uint64_t start=0, acquired=0, held=0, waited=0, prep=0, bytes=0;
     uint64_t drain=0, unwire=0;
-    unsigned drain_passes=0;
+    unsigned drain_passes=0, drain_wake_rechecks=0;
     bool unmapped_system=false,deferred_unwire=false;
     size_t spans=0;
 
@@ -649,9 +649,9 @@ struct BoTiming {
             (unsigned long long)held,(unsigned long long)prep,
             static_cast<unsigned>(status));
         if(!strcmp(operation,"free"))
-            IOLog("PONG GPU MEM FREE DETAIL: pid=%d bytes=%llu drain_us=%llu passes=%u unwire_us=%llu unmapped_system=%u deferred=%u\n",
+            IOLog("PONG GPU MEM FREE DETAIL: pid=%d bytes=%llu drain_us=%llu passes=%u unwire_us=%llu unmapped_system=%u deferred=%u bofree_v177_rechecks=%u\n",
                 proc_selfpid(),(unsigned long long)bytes,(unsigned long long)drain,drain_passes,
-                (unsigned long long)unwire,unmapped_system?1u:0u,deferred_unwire?1u:0u);
+                (unsigned long long)unwire,unmapped_system?1u:0u,deferred_unwire?1u:0u,drain_wake_rechecks);
     }
 };
 
@@ -1091,11 +1091,18 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
                 status=g.submit->retireCompleted();
                 // Keep the initial authoritative sweep/error propagation.
                 // Unpublished private pages have no GPU address to drain.
-                if(!status && !timing.unmapped_system && connection->core_->ownRangeOutstanding())
-                    status=kIOReturnTimeout;
+                uint32_t pending=0;
+                if(!status && !timing.unmapped_system && connection->core_->ownRangeOutstanding(
+                    g.clock.idle_if_fence_pending?&pending:nullptr))status=kIOReturnTimeout;
                 if(status!=kIOReturnTimeout || g.clock.now_us(g.clock.cookie)-began>=500000)break;
                 timing.unlock();
-                if(g.clock.idle)g.clock.idle(g.clock.cookie);else IOSleep(1);
+                if(pending && g.clock.idle_if_fence_pending) {
+                    // Close the completion-before-registration window. This
+                    // check only governs sleep; the next locked pass retires.
+                    if(!g.clock.idle_if_fence_pending(g.clock.cookie,pending))
+                        ++timing.drain_wake_rechecks;
+                } else if(g.clock.idle)g.clock.idle(g.clock.cookie);
+                else IOSleep(1);
                 timing.lock();
                 if(!connection->live_ || connection->closing_ || !pong_adreno_native_healthy()) {
                     status=kIOReturnNotReady;break;
