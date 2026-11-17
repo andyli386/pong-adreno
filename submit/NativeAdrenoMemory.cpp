@@ -638,6 +638,19 @@ IOReturn NativeAdrenoMemory::releaseSystemInto(NativeAdrenoSystemPages *out)
     descriptor_=nullptr;prepared_=false;
     return release(); // Remove spans/ownership under the gate; VM after it.
 }
+IOReturn NativeAdrenoMemory::releaseCloseDescriptorInto(IOMemoryDescriptor **out)
+{
+    if(!out || !prepared_ || device_references_ || quarantined_ ||
+        (write_combined_ && !system_) ||
+        (!imported_ && (!system_ || !descriptor_)))return release();
+    // With no descriptors and no legacy page cache-mode transition,
+    // release() now only updates local accounting and cannot fail.
+    *out=imported_?imported_:descriptor_;
+    imported_=nullptr;
+    descriptor_=nullptr;
+    prepared_=false;
+    return release();
+}
 IOReturn NativeAdrenoMemory::holdForDevice()
 {
     if(!backed() || !prepared_ || !span_count_ || quarantined_)return kIOReturnNotReady;

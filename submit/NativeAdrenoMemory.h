@@ -122,6 +122,9 @@ public:
     // Only after real fence retirement, user unmapping and SMMU unmap.
     // Move VM unwiring/freeing outside the shared device gate.
     IOReturn releaseSystemInto(NativeAdrenoSystemPages *);
+    // During connection teardown, transfer a prepared VM descriptor only
+    // after the user views, device references and GPU mapping are gone.
+    IOReturn releaseCloseDescriptorInto(IOMemoryDescriptor **);
     bool system() const {return system_;}
     /* One physically contiguous block taken from the VM early (while memory is not yet fragmented) and cut into BOs afterwards: a BO from it is
      * one span of the GPU's table instead of one per scattered page (int-137: 59474 spans for 332 MiB, the 65536 span capacity ran out,

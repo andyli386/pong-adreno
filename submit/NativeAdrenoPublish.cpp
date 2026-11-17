@@ -209,6 +209,8 @@ class AGXDeviceUserClient : public IOUserClient {
     OSDeclareDefaultStructors(AGXDeviceUserClient)
     bool live_=false;
     bool closing_=false;
+    bool closeActive_=false; // Protected by the shared device gate.
+    bool cpuMappingActive_=false; // Protected by the shared device gate.
     bool handoffOnly_=false;
     IOBufferMemoryDescriptor *traceSnapshots_[2]{};
     task_t handoffTask_=nullptr;
@@ -261,7 +263,14 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
             AGXDeviceUserClient *owner=gMailboxOwner;
             if(owner)owner->retain();
             IOLockUnlock(g.lock);
-            status=owner?runCore(owner,method,input,in_size,output,out_size):kIOReturnNotReady;
+#if PONG_GUEST_22H374
+            // A CPU view must use the IOKit IPC lock that also covers
+            // creation of the corresponding IOMemoryMap.
+            if(method==NativeAdrenoMethodBoCpuMap || method==NativeAdrenoMethodBoCpuUnmap)
+                status=kIOReturnUnsupported;
+            else
+#endif
+                status=owner?runCore(owner,method,input,in_size,output,out_size):kIOReturnNotReady;
             if(owner)owner->release();
             if(!status)memcpy(const_cast<uint32_t *>(gMailboxWords)+0x200,output,out_size);
         }
@@ -396,18 +405,29 @@ IOReturn AGXDeviceUserClient::clientClose()
     const uint64_t entered=receipt?g.clock.now_us(g.clock.cookie):0;
     if(receipt)IOLog("PONG GPU CLOSE V175: id=%u phase=begin client=%s slot=%u\n",
         receipt,name_,slot_);
-    if(handoffOnly_ && handoffTask_) {pong_scanout_disconnect(handoffTask_);handoffTask_=nullptr;}
     IOLockLock(g.lock);
-    closing_=true;
+    if(closeActive_) {
+        IOLockUnlock(g.lock);
+        return kIOReturnBusy;
+    }
+    closeActive_=true;
+    __atomic_store_n(&closing_,true,__ATOMIC_RELEASE);
     IOLockUnlock(g.lock);
+    if(handoffOnly_ && handoffTask_) {pong_scanout_disconnect(handoffTask_);handoffTask_=nullptr;}
     const IOReturn unmap=dropViews(0);
     if(receipt)IOLog("PONG GPU CLOSE V175: id=%u phase=views status=0x%x elapsed_us=%llu\n",
         receipt,static_cast<unsigned>(unmap),
         static_cast<unsigned long long>(g.clock.now_us(g.clock.cookie)-entered));
-    if(unmap)return unmap;
+    if(unmap) {
+        IOLockLock(g.lock);
+        closeActive_=false;
+        IOLockUnlock(g.lock);
+        return unmap;
+    }
     IOLockLock(g.lock);
     IOReturn status=kIOReturnSuccess, drainStatus=kIOReturnNotReady;
-    uint64_t drainTime=0, releaseTime=0;
+    uint64_t drainTime=0, releaseTime=0, unwireTime=0;
+    size_t unwireAttempts=0, unwireFailures=0;
     bool releaseAttempted=false;
     AGXDeviceUserClient *mailbox=nullptr;
     if(gMailboxOwner==this) {mailbox=gMailboxOwner;gMailboxOwner=nullptr;}
@@ -432,8 +452,17 @@ IOReturn AGXDeviceUserClient::clientClose()
         }
         if(!status) {
             releaseAttempted=true;
-            status=core_->releaseAll(&g.clock,0);
-            if(receipt)releaseTime=g.clock.now_us(g.clock.cookie)-drained;
+            status=core_->releaseAll(&g.clock,0,true);
+            const uint64_t detached=receipt?g.clock.now_us(g.clock.cookie):0;
+            if(receipt)releaseTime=detached-drained;
+            // Even a partial release can have retired descriptors. Keep
+            // the connection closed to new calls while the VM unwires them.
+            IOLockUnlock(g.lock);
+            const IOReturn unwire=core_->completeCloseDescriptors(unwireAttempts,unwireFailures);
+            if(receipt)unwireTime=g.clock.now_us(g.clock.cookie)-detached;
+            IOLockLock(g.lock);
+            if(!status)status=unwire;
+            if(!status)status=core_->close();
         }
         /* A failed teardown leaves the objects live and the slot taken: nothing is forced or reused. */
         if(!status) {
@@ -446,7 +475,11 @@ IOReturn AGXDeviceUserClient::clientClose()
             }
         }
     }
+    closeActive_=false;
     IOLockUnlock(g.lock);
+    if(receipt && unwireAttempts)IOLog("PONG GPU CLOSE V178: id=%u descriptors=%zu failures=%zu unwire_us=%llu\n",
+        receipt,unwireAttempts,unwireFailures,static_cast<unsigned long long>(unwireTime));
+    if(unwireFailures)IOLog("Pong Adreno: close retained %zu VM descriptors after unwire failure\n",unwireFailures);
     if(receipt)IOLog("PONG GPU CLOSE V175: id=%u phase=end drain_status=0x%x status=0x%x "
         "drain_us=%llu release_attempted=%u release_us=%llu elapsed_us=%llu\n",
         receipt,static_cast<unsigned>(drainStatus),static_cast<unsigned>(status),
@@ -1295,19 +1328,55 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
         native_adreno_export_stats[2]=piece.generation;native_adreno_export_stats[3]=piece.total;
         return kIOReturnSuccess;
     }
-    if(method==NativeAdrenoMethodBoCpuUnmap && input && input_size==sizeof(NativeAdrenoAbiBoCpuUnmap)) {
-        /* The view is shared by every CPU mapping of the BO, and dropViews removes all of them. A BO mapped twice (the view cache served 207
-         * second requests in int-177) lost both mappings at the first unmap, and the other holder's next store hit an unmapped page: the
-         * render server's crash in the command stream writes of vkCmdCopyBuffer. Only the last lease takes the view down; the earlier
-         * ones leave their mapping until it, or the client unmaps it itself (IOConnectUnmapMemory64 works on the cached view). */
-        const uint32_t token=static_cast<const NativeAdrenoAbiBoCpuUnmap *>(input)->token;
+    // External methods can run concurrently under the shared IOKit IPC
+    // lock. Serialize lease transitions on this connection so two unmaps
+    // cannot both see a non-final lease and leave a live user mapping.
+    struct CpuMappingTransition {
+        bool *active=nullptr;
+        IOReturn enter(bool &busy) {
+            IOLockLock(g.lock);
+            if(busy) {
+                uint64_t deadline;
+                clock_interval_to_deadline(500,kMillisecondScale,&deadline);
+                while(busy) {
+                    if(IOLockSleepDeadline(g.lock,&busy,deadline,THREAD_UNINT)!=THREAD_AWAKENED && busy) {
+                        IOLockUnlock(g.lock);
+                        return kIOReturnTimeout;
+                    }
+                }
+            }
+            active=&busy;
+            busy=true;
+            IOLockUnlock(g.lock);
+            return kIOReturnSuccess;
+        }
+        ~CpuMappingTransition() {
+            if(!active)return;
+            IOLockLock(g.lock);
+            *active=false;
+            IOLockWakeup(g.lock,active,false);
+            IOLockUnlock(g.lock);
+        }
+    } mapping;
+    if(method==NativeAdrenoMethodBoCpuMap || method==NativeAdrenoMethodBoCpuUnmap) {
+        const IOReturn status=mapping.enter(cpuMappingActive_);
+        if(status)return status;
+    }
+    if(method==NativeAdrenoMethodBoCpuUnmap && input && input_size==sizeof(NativeAdrenoAbiBoCpuUnmap) && !output_size) {
+        NativeAdrenoAbiBoCpuUnmap request{};
+        memcpy(&request,input,sizeof(request));
+        if(!request.handle || !request.token || request.reserved)return kIOReturnBadArgument;
+
         IOLockLock(g.lock);
-        const uint32_t leases=live_?core_->mappingLeases(token):0;
+        const uint32_t leases=live_ && !closing_?core_->mappingLeases(request.token,request.handle):0;
         IOLockUnlock(g.lock);
-        if(leases>1)native_adreno_view_kept=native_adreno_view_kept+1;
-        else {
-            const IOReturn status=dropViews(token);
+        if(leases==1) {
+            // Keep the final lease until the VM removes every cached view.
+            // BoFree therefore cannot recycle the physical backing meanwhile.
+            const IOReturn status=dropViews(request.token);
             if(status)return status;
+        } else if(leases>1) {
+            __atomic_fetch_add(&native_adreno_view_kept,1,__ATOMIC_RELAXED);
         }
     }
     if(method==NativeAdrenoMethodBoImport) {

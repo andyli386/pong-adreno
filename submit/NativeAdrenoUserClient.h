@@ -21,6 +21,9 @@ class NativeAdrenoUserClient final {
     struct Queue {uint32_t id=0;bool active=false;};
     struct Entry {
         NativeAdrenoMemory memory;
+        // Teardown keeps the detached descriptor in its existing BO entry.
+        // A closing client cannot publish any new entries.
+        IOMemoryDescriptor *closeDescriptor=nullptr;
         uint64_t handle=0;
         uint64_t mapped=0;
         uint64_t iova=0;
@@ -99,11 +102,15 @@ public:
     IOReturn close();
     /* Connection teardown: waits for every outstanding job, then unmaps and frees every object, closes every queue and
      * closes the client. The first failure stops it and leaves what remains live; nothing is forced. */
-    IOReturn releaseAll(const NativeAdrenoRingClock *,uint32_t timeout_us);
+    // A staged close holds prepared descriptors until the caller finishes
+    // VM completion outside the device gate, then calls close().
+    IOReturn releaseAll(const NativeAdrenoRingClock *,uint32_t timeout_us,
+        bool stageCloseDescriptors=false);
+    IOReturn completeCloseDescriptors(size_t &attempted,size_t &failures);
     /* Backing object of a token returned by cpuMap while its lease is held (clientMemoryForType); null otherwise. */
     NativeAdrenoMemory *memoryForToken(uint32_t token);
     /* CPU mappings of the BO of this token that BoCpuMap handed out and BoCpuUnmap has not given back; 0 for no such BO. */
-    uint32_t mappingLeases(uint32_t token) const;
+    uint32_t mappingLeases(uint32_t token,uint64_t handle=0) const;
     IOReturn query(NativeAdrenoAbiParams *);
     IOReturn setPriority(const NativeAdrenoAbiPriority *);
     IOReturn syncHostRange(const NativeAdrenoAbiSyncHostRange *);
@@ -120,7 +127,7 @@ public:
         NativeAdrenoTaskPages *prepared=nullptr,IOReturn preparation=kIOReturnSuccess);
     /* Unmaps if still mapped, then releases the backing object. A failure at
      * either step keeps the entry live and unmapped where possible. */
-    IOReturn freeBo(const NativeAdrenoAbiBoFree *);
+    IOReturn freeBo(const NativeAdrenoAbiBoFree *,IOMemoryDescriptor **close_descriptor=nullptr);
     IOReturn submit(const NativeAdrenoAbiSubmit *,NativeAdrenoAbiSubmitReply *,
         const NativeAdrenoRingClock *);
     IOReturn cpuMap(const NativeAdrenoAbiBoCpuMap *,NativeAdrenoAbiBoCpuMapReply *);

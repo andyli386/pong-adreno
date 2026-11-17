@@ -2,6 +2,7 @@
 #define NATIVE_GPU_TRACE_OPTIONAL
 #include "NativeGpuTrace.h"
 #include "NativeAdrenoUserClient.h"
+#include <IOKit/IOMemoryDescriptor.h>
 extern "C" volatile uint32_t native_adreno_trace_stage;
 /* 0 keeps user BOs cacheable and maintained before every submission (int-070..097); the board sets it from the sheng-gpu-wc boot argument. */
 extern "C" {volatile uint32_t native_adreno_wc_enabled=1;}
@@ -148,13 +149,18 @@ IOReturn NativeAdrenoUserClient::close()
     if(!open_)return kIOReturnNotReady;
     if(liveObjects() || ownRangeOutstanding())return kIOReturnBusy;
     for(size_t i=1;i<NativeAdrenoAbiMaxQueues;++i)if(queues_[i].active)return kIOReturnBusy;
+    for(size_t i=0;i<entry_count_;++i) {
+        const Entry *entry=entryAt(i);
+        if(entry && entry->closeDescriptor)return kIOReturnBusy;
+    }
     for(size_t i=0;i<EntryChunks;++i)if(entries_[i])IODeleteData(entries_[i],Entry,EntryChunk);
     IODeleteData(entries_,Entry *,EntryChunks);entries_=nullptr;entry_count_=0;index_.release();free_hint_=live_=0;
     queue_base_=0;scoped_=used_=false;window_start_=window_bytes_=window_peak_=0;
     open_=false;for(auto &queue:queues_)queue=Queue{};vm_=nullptr;submit_=nullptr;ring_=nullptr;timer_=nullptr;status_=nullptr;info_=nullptr;
     return kIOReturnSuccess;
 }
-IOReturn NativeAdrenoUserClient::releaseAll(const NativeAdrenoRingClock *clock,uint32_t timeout_us)
+IOReturn NativeAdrenoUserClient::releaseAll(const NativeAdrenoRingClock *clock,uint32_t timeout_us,
+    bool stageCloseDescriptors)
 {
     if(!open_)return kIOReturnNotReady;
     if(!clock)return kIOReturnBadArgument;
@@ -166,11 +172,30 @@ IOReturn NativeAdrenoUserClient::releaseAll(const NativeAdrenoRingClock *clock,u
         Entry &entry=*at;
         entry.mapping_leases=0;
         NativeAdrenoAbiBoFree request{entry.handle};
-        status=freeBo(&request);
+        status=freeBo(&request,stageCloseDescriptors?&entry.closeDescriptor:nullptr);
         if(status)return status;
     }
     for(size_t i=1;i<NativeAdrenoAbiMaxQueues;++i)queues_[i]=Queue{};
-    return close();
+    return stageCloseDescriptors?kIOReturnSuccess:close();
+}
+IOReturn NativeAdrenoUserClient::completeCloseDescriptors(size_t &attempted,size_t &failures)
+{
+    IOReturn status=kIOReturnSuccess;
+    for(size_t i=0;i<entry_count_;++i) {
+        Entry *entry=entryAt(i);
+        if(!entry || !entry->closeDescriptor)continue;
+        ++attempted;
+        const IOReturn result=entry->closeDescriptor->complete();
+        if(result) {
+            // Keep failed descriptors wired and retained for a teardown retry.
+            if(!status)status=result;
+            ++failures;
+            continue;
+        }
+        entry->closeDescriptor->release();
+        entry->closeDescriptor=nullptr;
+    }
+    return status;
 }
 NativeAdrenoMemory *NativeAdrenoUserClient::memoryForToken(uint32_t token)
 {
@@ -178,11 +203,12 @@ NativeAdrenoMemory *NativeAdrenoUserClient::memoryForToken(uint32_t token)
     Entry *entry=entryAt(token-1);
     return entry && entry->used && !entry->unreleasable && entry->token==token && entry->mapping_leases?&entry->memory:nullptr;
 }
-uint32_t NativeAdrenoUserClient::mappingLeases(uint32_t token) const
+uint32_t NativeAdrenoUserClient::mappingLeases(uint32_t token,uint64_t handle) const
 {
     if(!open_ || !token || token>entry_count_)return 0;
     const Entry *entry=entryAt(token-1);
-    return entry && entry->used && entry->token==token?entry->mapping_leases:0;
+    return entry && entry->used && !entry->unreleasable && entry->token==token &&
+        (!handle || entry->handle==handle)?entry->mapping_leases:0;
 }
 IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
 {
@@ -363,7 +389,8 @@ static void noteFreeRefused(bool imported,uint64_t handle,IOReturn status)
     if(!imported)return;
     native_adreno_import_live[1]=native_adreno_import_live[1]+1;native_adreno_import_live[2]=(uint32_t)status;noteImportState(handle,3);
 }
-IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
+IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request,
+    IOMemoryDescriptor **close_descriptor)
 {
     native_adreno_trace_stage=1;
     if(!request)return kIOReturnBadArgument;
@@ -382,7 +409,10 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
         if(unmap) {noteFreeRefused(entry->imported,entry->handle,unmap);return unmap;}
         entry->mapped_state=false;entry->mapped=0;entry->iova=0;
     }
-    const IOReturn release=freed_pages_?entry->memory.releaseSystemInto(freed_pages_):entry->memory.release();
+    IOReturn release;
+    if(close_descriptor)release=entry->memory.releaseCloseDescriptorInto(close_descriptor);
+    else if(freed_pages_)release=entry->memory.releaseSystemInto(freed_pages_);
+    else release=entry->memory.release();
     if(release) {noteFreeRefused(entry->imported,entry->handle,release);return release;}
     if(entry->imported) {native_adreno_import_live[0]=native_adreno_import_live[0]-1;noteImportState(entry->handle,2);}
     clear(*entry);
