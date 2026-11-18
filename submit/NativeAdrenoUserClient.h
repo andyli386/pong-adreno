@@ -48,6 +48,7 @@ class NativeAdrenoUserClient final {
         return entries_ && index<entry_count_ && entries_[index/EntryChunk] ?
             &entries_[index/EntryChunk][index%EntryChunk] : nullptr;
     }
+    // Slots in initialized chunks. Chunks are retained until close().
     size_t entry_count_=0;
     NativeAdrenoHandleIndex<NativeAdrenoClientMaxObjects> index_;
     size_t free_hint_=0,live_=0;

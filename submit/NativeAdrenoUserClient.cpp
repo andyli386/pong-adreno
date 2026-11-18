@@ -19,7 +19,7 @@ extern "C" int proc_selfpid(void);
 extern "C" void proc_selfname(char *,int);
 #endif
 extern "C" {volatile uint64_t native_adreno_explicit_sync_stats[3];}
-extern "C" {volatile uint64_t native_adreno_host_batch_stats[4];}
+extern "C" {volatile uint64_t native_adreno_host_batch_stats[5];}
 static unsigned gImportNext;
 static void noteImportState(uint64_t handle,uint64_t state)
 {
@@ -72,13 +72,14 @@ void NativeAdrenoUserClient::clear(Entry &entry)
 }
 NativeAdrenoUserClient::Entry *NativeAdrenoUserClient::free()
 {
-    for(size_t i=free_hint_;i<entry_count_;++i) {
+    for(size_t i=free_hint_;i<NativeAdrenoClientMaxObjects;++i) {
         const size_t chunk=i/EntryChunk;
         if(!entries_[chunk]) {
             entries_[chunk]=IONewData(Entry,EntryChunk);
             if(!entries_[chunk])return nullptr;
             memset(entries_[chunk],0,sizeof(Entry)*EntryChunk);
             for(size_t n=0;n<EntryChunk;++n)entries_[chunk][n].slot=uint32_t(chunk*EntryChunk+n);
+            entry_count_=(chunk+1)*EntryChunk;
         }
         Entry *entry=entryAt(i);
         if(!entry->used) {free_hint_=i;return entry;}
@@ -109,7 +110,7 @@ IOReturn NativeAdrenoUserClient::open(uint32_t abi_version,NativeAdrenoVm *vm,
     if(!entries_)return kIOReturnNoMemory;
     memset(entries_,0,sizeof(Entry *)*EntryChunks);
     if(!index_.allocate()) {IODeleteData(entries_,Entry *,EntryChunks);entries_=nullptr;return kIOReturnNoMemory;}
-    entry_count_=NativeAdrenoClientMaxObjects;free_hint_=live_=0;
+    entry_count_=free_hint_=live_=0;
     vm_=vm;submit_=submit;ring_=ring;input_bits_=input_bits;output_bits_=output_bits;
     next_handle_=1;open_=true;
     queues_[0]={0,true};
@@ -597,6 +598,7 @@ IOReturn NativeAdrenoUserClient::syncHostBatch(const NativeAdrenoAbiSyncHostBatc
     native_adreno_explicit_sync_stats[2]+=result.elapsed_us;
     native_adreno_host_batch_stats[0]++;native_adreno_host_batch_stats[1]+=r->count;
     native_adreno_host_batch_stats[2]+=entries;native_adreno_host_batch_stats[3]+=result.elapsed_us;
+    native_adreno_host_batch_stats[4]+=entry_count_;
     *reply=result;return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoUserClient::attachTimer(const NativeAdrenoTimer *timer)

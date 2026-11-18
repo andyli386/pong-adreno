@@ -16,7 +16,7 @@ extern "C" void thor_switcher_gpu_fence_record(uint32_t, uint32_t, const uint64_
 #endif
 extern "C" volatile uint64_t native_adreno_explicit_sync_stats[3];
 extern "C" volatile uint64_t native_adreno_cache_batches[3];
-extern "C" volatile uint64_t native_adreno_host_batch_stats[4];
+extern "C" volatile uint64_t native_adreno_host_batch_stats[5];
 extern "C" volatile uint64_t native_adreno_vm_phase_us[2][8],native_adreno_cache_stats[5],native_adreno_reassert_ticks;
 
 /* CP_INDIRECT_BUFFER is opcode 0x3f with a 3-word payload: 64-bit GPU address
@@ -442,9 +442,10 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         IOLog("PONG GPU SWEEP V167: fence_reads=%llu active_slots=%llu\n",
             static_cast<unsigned long long>(retire_sweep_reads_),
             static_cast<unsigned long long>(retire_sweep_slots_));
-        IOLog("[gpu host batches] calls=%llu ranges=%llu entries=%llu total_us=%llu\n",
+        IOLog("[gpu host batches] calls=%llu ranges=%llu entries=%llu total_us=%llu scan_slots=%llu\n",
             (unsigned long long)native_adreno_host_batch_stats[0],(unsigned long long)native_adreno_host_batch_stats[1],
-            (unsigned long long)native_adreno_host_batch_stats[2],(unsigned long long)native_adreno_host_batch_stats[3]);
+            (unsigned long long)native_adreno_host_batch_stats[2],(unsigned long long)native_adreno_host_batch_stats[3],
+            (unsigned long long)native_adreno_host_batch_stats[4]);
         for(unsigned row=0;row<2;++row)
             IOLog("[vm %s] n=%llu observe_us=%llu handoff_us=%llu tables_us=%llu bookkeeping_us=%llu preflight_us=%llu max_us=%llu\n",row?"unmap":"map",
                 (unsigned long long)native_adreno_vm_phase_us[row][0],(unsigned long long)native_adreno_vm_phase_us[row][1],
