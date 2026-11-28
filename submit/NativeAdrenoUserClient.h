@@ -21,12 +21,16 @@ class NativeAdrenoUserClient final {
     struct Queue {uint32_t id=0;bool active=false;};
     struct Entry {
         NativeAdrenoMemory memory;
+        // Teardown keeps the detached descriptor in its existing BO entry.
+        // A closing client cannot publish any new entries.
+        IOMemoryDescriptor *closeDescriptor=nullptr;
         uint64_t handle=0;
         uint64_t mapped=0;
         uint64_t iova=0;
         uint64_t host_address=0;
         bool used=false;
         bool mapped_state=false;
+        bool gpu_map_attempted=false;
         bool unreleasable=false;
         bool imported=false;
         uint32_t imported_pid=0;
@@ -44,6 +48,7 @@ class NativeAdrenoUserClient final {
         return entries_ && index<entry_count_ && entries_[index/EntryChunk] ?
             &entries_[index/EntryChunk][index%EntryChunk] : nullptr;
     }
+    // Slots in initialized chunks. Chunks are retained until close().
     size_t entry_count_=0;
     NativeAdrenoHandleIndex<NativeAdrenoClientMaxObjects> index_;
     size_t free_hint_=0,live_=0;
@@ -70,6 +75,7 @@ class NativeAdrenoUserClient final {
     NativeAdrenoSubmitBuffer submit_buffers_[NativeAdrenoAbiMaxBatchBuffers]{};
     NativeAdrenoSystemPages *offered_pages_=nullptr;
     NativeAdrenoSystemPages *freed_pages_=nullptr;
+    IOMemoryDescriptor **freed_import_=nullptr;
     IOReturn submitRecords(const void *,uint32_t,NativeAdrenoAbiSubmitReply *,const NativeAdrenoRingClock *);
     Entry *find(uint64_t);
     Entry *free();
@@ -90,16 +96,23 @@ public:
     /* Highest end address (exclusive) any mapping of this client has reached, 0 before the first. */
     uint64_t windowPeak() const {return window_peak_;}
     /* Whether any job is unobserved in the range this client owns (never, while it owns none). */
-    bool ownRangeOutstanding() const;
+    bool ownRangeOutstanding(uint32_t *oldest=nullptr) const;
+    // With the device gate held, only a private, never-mapped system BO
+    // can bypass the client-wide drain.
+    bool canFreeUnmappedSystemBo(uint64_t handle);
     /* Refuses while any object is live or any of this client's jobs is unobserved. */
     IOReturn close();
     /* Connection teardown: waits for every outstanding job, then unmaps and frees every object, closes every queue and
      * closes the client. The first failure stops it and leaves what remains live; nothing is forced. */
-    IOReturn releaseAll(const NativeAdrenoRingClock *,uint32_t timeout_us);
+    // A staged close holds prepared descriptors until the caller finishes
+    // VM completion outside the device gate, then calls close().
+    IOReturn releaseAll(const NativeAdrenoRingClock *,uint32_t timeout_us,
+        bool stageCloseDescriptors=false);
+    IOReturn completeCloseDescriptors(size_t &attempted,size_t &failures);
     /* Backing object of a token returned by cpuMap while its lease is held (clientMemoryForType); null otherwise. */
     NativeAdrenoMemory *memoryForToken(uint32_t token);
     /* CPU mappings of the BO of this token that BoCpuMap handed out and BoCpuUnmap has not given back; 0 for no such BO. */
-    uint32_t mappingLeases(uint32_t token) const;
+    uint32_t mappingLeases(uint32_t token,uint64_t handle=0) const;
     IOReturn query(NativeAdrenoAbiParams *);
     IOReturn setPriority(const NativeAdrenoAbiPriority *);
     IOReturn syncHostRange(const NativeAdrenoAbiSyncHostRange *);
@@ -107,15 +120,20 @@ public:
     int32_t submitPriority() const;
     IOReturn allocBo(const NativeAdrenoAbiBoAlloc *,NativeAdrenoAbiBoAllocReply *);
     void offerSystemPages(NativeAdrenoSystemPages *pages) {offered_pages_=pages;}
-    void collectFreedPages(NativeAdrenoSystemPages *pages) {freed_pages_=pages;}
+    void collectFreedPages(NativeAdrenoSystemPages *pages,IOMemoryDescriptor **import=nullptr) {
+        freed_pages_=pages;
+        freed_import_=import;
+    }
+    IOReturn finishImportFree(uint64_t handle,IOMemoryDescriptor *descriptor,IOReturn completion);
     IOReturn allocBoInner(const NativeAdrenoAbiBoAlloc *,NativeAdrenoAbiBoAllocReply *);
     IOReturn mapBo(const NativeAdrenoAbiBoMap *,NativeAdrenoAbiBoMapReply *);
     /* BoImport: pins the caller's pages. Only the IOKit wrapper can call it, with the calling task; dispatch() refuses the method
      * because it has no task (the kernel mailbox path cannot import). */
-    IOReturn importBo(const NativeAdrenoAbiBoImport *,void *task,NativeAdrenoAbiBoAllocReply *);
+    IOReturn importBo(const NativeAdrenoAbiBoImport *,void *task,NativeAdrenoAbiBoAllocReply *,
+        NativeAdrenoTaskPages *prepared=nullptr,IOReturn preparation=kIOReturnSuccess);
     /* Unmaps if still mapped, then releases the backing object. A failure at
      * either step keeps the entry live and unmapped where possible. */
-    IOReturn freeBo(const NativeAdrenoAbiBoFree *);
+    IOReturn freeBo(const NativeAdrenoAbiBoFree *,IOMemoryDescriptor **close_descriptor=nullptr);
     IOReturn submit(const NativeAdrenoAbiSubmit *,NativeAdrenoAbiSubmitReply *,
         const NativeAdrenoRingClock *);
     IOReturn cpuMap(const NativeAdrenoAbiBoCpuMap *,NativeAdrenoAbiBoCpuMapReply *);

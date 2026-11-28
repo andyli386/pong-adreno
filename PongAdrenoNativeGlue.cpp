@@ -2,6 +2,7 @@
 /* A730 board -> complete upstream NativeAdreno publication/runtime. */
 #include "PongAdrenoCp.h"
 #include "PongAdrenoScanout.h"
+#include "ThorSoftwareDisplayPolicy.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <pexpert/pexpert.h>
@@ -48,6 +49,10 @@ bool PongAdrenoPublishClient(PongCpBackend *device)
 {
     if(backend || !device || !device->healthy())return false;
     backend=device;
+    if (pongThorSoftwareDisplay()) {
+        IOLog("THOR GPU V205: healthy kernel backend; raw and Metal services withheld for software display\n");
+        return true;
+    }
     const IOReturn result=native_adreno_publish(device->vm,device->submit,device->ring,
         &device->clock,device->timer,&device->info,32,device->output_bits);
     if(result)return false;

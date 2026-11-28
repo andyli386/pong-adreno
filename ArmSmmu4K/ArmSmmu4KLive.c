@@ -246,16 +246,38 @@ static ArmSmmu4KStatus walk(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *s
     }
     return ArmSmmu4KSuccess;
 }
-static ArmSmmu4KStatus leaf_index(const ArmSmmu4KLiveArena *a,
-    const ArmSmmu4KResult *shape,uint64_t va,size_t *index,ArmSmmu4KLiveResult *r);
+/* A single leaf-table page covers 512 adjacent virtual pages. The caller serializes
+ * changes and only leaf slots are written. Rewalk the actual upper descriptors on
+ * each new virtual leaf table and on every pass of the transaction. */
+typedef struct {
+    uint64_t virtual_table;
+    size_t table_page;
+} LeafCursor;
+#define EMPTY_LEAF_CURSOR ((LeafCursor){UINT64_MAX,0})
+static ArmSmmu4KStatus resolve_leaf(const ArmSmmu4KLiveArena *a,
+    const ArmSmmu4KResult *shape,uint64_t va,LeafCursor *cursor,ArmSmmu4KLiveResult *r);
+
+/* In a large buffer nearly every leaf shares the already validated upper
+ * descriptors with its predecessor. Keep that lookup at the call site. */
+static inline __attribute__((always_inline)) ArmSmmu4KStatus leaf_index(const ArmSmmu4KLiveArena *a,
+    const ArmSmmu4KResult *shape,uint64_t va,LeafCursor *cursor,size_t *index,ArmSmmu4KLiveResult *r)
+{
+    if(cursor->virtual_table!=(va>>21)) {
+        ArmSmmu4KStatus status=resolve_leaf(a,shape,va,cursor,r);
+        if(status!=ArmSmmu4KSuccess)return status;
+    }
+    *index=cursor->table_page*512+((va>>12)&511);
+    return ArmSmmu4KSuccess;
+}
 /* The changed leaves alone, through the table path each one's address takes: before the store (after=0) each holds what the
  * operation replaces (nothing for a map, its range's descriptor for an unmap), after it what the operation wrote. */
 static ArmSmmu4KStatus verify_changed(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *shape,
     const ArmSmmu4KRange *changes,size_t changed,unsigned map,unsigned after,ArmSmmu4KLiveResult *r)
 {
+    LeafCursor cursor=EMPTY_LEAF_CURSOR;
     for(size_t i=0;i<changed;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
         const uint64_t va=changes[i].iova+offset;size_t index;
-        ArmSmmu4KStatus status=leaf_index(a,shape,va,&index,r);if(status!=ArmSmmu4KSuccess)return status;
+        ArmSmmu4KStatus status=leaf_index(a,shape,va,&cursor,&index,r);if(status!=ArmSmmu4KSuccess)return status;
         const uint64_t want=(map==after)?descriptor(&changes[i],va):0;
         ++r->descriptor_reads;
         if(a->mapping[index]!=want)return ArmSmmu4KStateMismatch;
@@ -305,8 +327,8 @@ ArmSmmu4KStatus ArmSmmu4KLiveAudit(const ArmSmmu4KLiveArena *a,const ArmSmmu4KLi
     status=verify(a,&shape,ranges,count,0,0,0,r);
     r->complete=status==ArmSmmu4KSuccess;return status;
 }
-static ArmSmmu4KStatus leaf_index(const ArmSmmu4KLiveArena *a,
-    const ArmSmmu4KResult *shape,uint64_t va,size_t *index,ArmSmmu4KLiveResult *r)
+static ArmSmmu4KStatus resolve_leaf(const ArmSmmu4KLiveArena *a,
+    const ArmSmmu4KResult *shape,uint64_t va,LeafCursor *cursor,ArmSmmu4KLiveResult *r)
 {
     size_t page=0;
     for(unsigned level=shape->start_level;level<3;++level) {
@@ -317,7 +339,7 @@ static ArmSmmu4KStatus leaf_index(const ArmSmmu4KLiveArena *a,
             physical-a->config.table_physical>=shape->table_pages*PAGE)return ArmSmmu4KStateMismatch;
         page=(size_t)((physical-a->config.table_physical)/PAGE);
     }
-    *index=page*512+((va>>12)&511);
+    *cursor=(LeafCursor){va>>21,page};
     return ArmSmmu4KSuccess;
 }
 static int overlaps(uint64_t a,uint64_t abytes,uint64_t b,uint64_t bbytes)
@@ -379,10 +401,51 @@ ArmSmmu4KStatus ArmSmmu4KLiveAuditContext(const ArmSmmu4KContextConfig *context,
     }
     r->complete=1;return ArmSmmu4KSuccess;
 }
+/* Publish only the changed leaf tables. The native GPU table pool is a
+ * single contiguous, cacheable allocation. Its publisher can clean adjacent
+ * pool pages in the same bounded 64 KiB batch used by ordinary owned memory.
+ * Legacy callbacks still receive exactly one table page at a time. */
+static ArmSmmu4KStatus publish_leaf_tables(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *shape,
+    const ArmSmmu4KRange *changes,size_t count,const ArmSmmu4KLiveVisibility *visibility,
+    size_t max_pages,ArmSmmu4KLiveResult *r)
+{
+    LeafCursor cursor=EMPTY_LEAF_CURSOR;
+    size_t first_page=0,pages=0,last_page=SIZE_MAX;
+    for(size_t i=0;i<count;++i) {
+        const uint64_t last=(changes[i].iova+(changes[i].bytes-1))>>21;
+        for(uint64_t table=changes[i].iova>>21;table<=last;++table) {
+            if(cursor.virtual_table==table)continue;
+            ArmSmmu4KStatus status=resolve_leaf(a,shape,table<<21,&cursor,r);
+            if(status)return status;
+            const size_t page=cursor.table_page;
+            if(last_page==page)continue;
+            if(pages && page!=first_page+pages) {
+                if(visibility->publish_table_page(visibility->cookie,a->mapping+first_page*512,pages*PAGE))
+                    return ArmSmmu4KIoError;
+                r->published_pages+=pages;
+                pages=0;
+            }
+            if(!pages)first_page=page;
+            last_page=page;
+            if(++pages==max_pages) {
+                if(visibility->publish_table_page(visibility->cookie,a->mapping+first_page*512,pages*PAGE))
+                    return ArmSmmu4KIoError;
+                r->published_pages+=pages;
+                pages=0;
+            }
+        }
+    }
+    if(pages) {
+        if(visibility->publish_table_page(visibility->cookie,a->mapping+first_page*512,pages*PAGE))
+            return ArmSmmu4KIoError;
+        r->published_pages+=pages;
+    }
+    return ArmSmmu4KSuccess;
+}
 static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *state,
     const ArmSmmu4KIo *io,unsigned bank,const ArmSmmu4KContextConfig *context,
     const ArmSmmu4KLiveVisibility *visibility,const ArmSmmu4KRange *before,size_t count,
-    const ArmSmmu4KLiveRegion *peer,const ArmSmmu4KRange *changes,size_t change_count,unsigned map,unsigned exclusive,unsigned budget,
+    const ArmSmmu4KLiveRegion *peer,const ArmSmmu4KRange *changes,size_t change_count,unsigned map,unsigned exclusive,unsigned budget,size_t publish_pages,
     ArmSmmu4KLiveResult *r)
 {
     if(!r)return ArmSmmu4KArgument;
@@ -436,9 +499,17 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
     if(map && changed>a->config.leaf_budget-leaves)return ArmSmmu4KBudget;
     if(map && (any_conflicting_alias(a,changes,change_count,changes,change_count) ||
         (!exclusive && any_conflicting_alias(a,changes,change_count,before,count))))return ArmSmmu4KOverlap;
-    for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
-        uint64_t va=changes[i].iova+offset,old=expected(before,count,va);
-        if(map?old!=0:old!=descriptor(&changes[i],va))return ArmSmmu4KStateMismatch;
+    /* Native BO unmap passes its range array as both the old software description
+     * and the change set. The checked, sorted and disjoint ranges above then
+     * describe themselves. The actual old page-table entries are still verified
+     * below before any store, including on this path. */
+    /* With an empty old software description a map also expects zero
+     * everywhere. The physical PTE preflight below still proves it. */
+    if(map ? count!=0 : (before!=changes || count!=change_count)) {
+        for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
+            uint64_t va=changes[i].iova+offset,old=expected(before,count,va);
+            if(map?old!=0:old!=descriptor(&changes[i],va))return ArmSmmu4KStateMismatch;
+        }
     }
     /* The context image and faults are observed around the stores of the whole-verification update only, and remembered there; the
      * caller observes its routes on its own schedule. After it the bank stays the caller's exclusively owned one; each of these
@@ -467,22 +538,22 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
     }
     /* All validation precedes the first store. Caller keeps every master
      * quiesced and retains both old/new object references through this call. */
+    LeafCursor write_cursor=EMPTY_LEAF_CURSOR;
     for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
         uint64_t va=changes[i].iova+offset;size_t index;
-        status=leaf_index(a,&shape,va,&index,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+        status=leaf_index(a,&shape,va,&write_cursor,&index,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
         a->mapping[index]=map?descriptor(&changes[i],va):0;++r->descriptor_writes;
     }
-    /* Sorted changes reach leaf pages in order, so each changed page is published once. */
-    size_t last_page=SIZE_MAX;
-    for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
-        size_t index;
-        status=leaf_index(a,&shape,changes[i].iova+offset,&index,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
-        size_t page=index/512;
-        if(page!=last_page) {
-            if(visibility->publish_table_page(visibility->cookie,a->mapping+page*512,4096)) {status=ArmSmmu4KIoError;goto poisoned;}
-            ++r->published_pages;last_page=page;
-        }
-    }
+    /* The validated changes are disjoint and sorted. When their page count
+     * fills the full virtual span there are no holes. Publishing visits the
+     * leaf tables only, so scatter in the mapped data pages is immaterial. */
+    const uint64_t first_va=changes[0].iova;
+    const ArmSmmu4KRange *last_change=&changes[change_count-1];
+    const uint64_t last_va=last_change->iova+(last_change->bytes-1);
+    const int dense_pages=(last_va-first_va)/PAGE+1==changed;
+    const ArmSmmu4KRange dense={first_va,0,changed*PAGE,0,0,0};
+    status=publish_leaf_tables(a,&shape,dense_pages?&dense:changes,dense_pages?1:change_count,visibility,publish_pages,r);
+    if(status!=ArmSmmu4KSuccess)goto poisoned;
     /* A map of leaves that were invalid needs no TLB invalidation: the TLBs hold no translation of an invalid descriptor (as Linux's
      * io-pgtable maps without one). The unmap invalidates the ASID before it reports the translation removed. */
     if(observed) {
@@ -523,11 +594,11 @@ ArmSmmu4KStatus ArmSmmu4KLiveUpdate(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveSta
     const ArmSmmu4KIo *io,unsigned bank,const ArmSmmu4KContextConfig *context,
     const ArmSmmu4KLiveVisibility *visibility,const ArmSmmu4KRange *before,size_t count,
     const ArmSmmu4KRange *change,unsigned map,unsigned budget,ArmSmmu4KLiveResult *r)
-{return update(a,state,io,bank,context,visibility,before,count,0,change,1,map,0,budget,r);}
+{return update(a,state,io,bank,context,visibility,before,count,0,change,1,map,0,budget,1,r);}
 static ArmSmmu4KStatus update_context(const ArmSmmu4KIo *io,unsigned bank,
     const ArmSmmu4KContextConfig *context,const ArmSmmu4KLiveRegion *lower,
     const ArmSmmu4KLiveRegion *upper,unsigned change_upper,const ArmSmmu4KLiveVisibility *visibility,
-    const ArmSmmu4KRange *changes,size_t change_count,unsigned map,unsigned exclusive,unsigned budget,ArmSmmu4KLiveResult *r)
+    const ArmSmmu4KRange *changes,size_t change_count,unsigned map,unsigned exclusive,unsigned budget,size_t publish_pages,ArmSmmu4KLiveResult *r)
 {
     if(!r)return ArmSmmu4KArgument;
     *r=(ArmSmmu4KLiveResult){0};r->must_retain_resources=1;
@@ -536,20 +607,29 @@ static ArmSmmu4KStatus update_context(const ArmSmmu4KIo *io,unsigned bank,
     if(!target || !target->state)return ArmSmmu4KArgument;
     ArmSmmu4KStatus status=context_metadata(context,lower,upper,target->state->generation==0);if(status)return status;
     return update(target->arena,target->state,io,bank,context,visibility,target->ranges,target->count,
-        peer,changes,change_count,map,exclusive,budget,r);
+        peer,changes,change_count,map,exclusive,budget,publish_pages,r);
 }
 ArmSmmu4KStatus ArmSmmu4KLiveUpdateContextBatch(const ArmSmmu4KIo *io,unsigned bank,
     const ArmSmmu4KContextConfig *context,const ArmSmmu4KLiveRegion *lower,
     const ArmSmmu4KLiveRegion *upper,unsigned change_upper,const ArmSmmu4KLiveVisibility *visibility,
     const ArmSmmu4KRange *changes,size_t change_count,unsigned map,unsigned budget,ArmSmmu4KLiveResult *r)
-{return update_context(io,bank,context,lower,upper,change_upper,visibility,changes,change_count,map,0,budget,r);}
+{return update_context(io,bank,context,lower,upper,change_upper,visibility,changes,change_count,map,0,budget,1,r);}
 ArmSmmu4KStatus ArmSmmu4KLiveMapContextBatchExclusive(const ArmSmmu4KIo *io,unsigned bank,
     const ArmSmmu4KContextConfig *context,const ArmSmmu4KLiveRegion *lower,
     const ArmSmmu4KLiveRegion *upper,unsigned change_upper,const ArmSmmu4KLiveVisibility *visibility,
     const ArmSmmu4KRange *changes,size_t change_count,unsigned budget,ArmSmmu4KLiveResult *r)
-{return update_context(io,bank,context,lower,upper,change_upper,visibility,changes,change_count,1,1,budget,r);}
+{return update_context(io,bank,context,lower,upper,change_upper,visibility,changes,change_count,1,1,budget,1,r);}
 ArmSmmu4KStatus ArmSmmu4KLiveUpdateContext(const ArmSmmu4KIo *io,unsigned bank,
     const ArmSmmu4KContextConfig *context,const ArmSmmu4KLiveRegion *lower,
     const ArmSmmu4KLiveRegion *upper,unsigned change_upper,const ArmSmmu4KLiveVisibility *visibility,
     const ArmSmmu4KRange *change,unsigned map,unsigned budget,ArmSmmu4KLiveResult *r)
 {return ArmSmmu4KLiveUpdateContextBatch(io,bank,context,lower,upper,change_upper,visibility,change,1,map,budget,r);}
+
+ArmSmmu4KStatus ArmSmmu4KLiveUpdateContextBatchRuns(const ArmSmmu4KIo *io,unsigned bank,
+    const ArmSmmu4KContextConfig *context,const ArmSmmu4KLiveRegion *lower,
+    const ArmSmmu4KLiveRegion *upper,unsigned change_upper,const ArmSmmu4KLiveVisibility *visibility,
+    const ArmSmmu4KRange *changes,size_t count,unsigned map,unsigned exclusive,unsigned budget,ArmSmmu4KLiveResult *r)
+{
+    return update_context(io,bank,context,lower,upper,change_upper,visibility,changes,count,map,exclusive,budget,
+        ArmSmmu4KMaxPublishPages,r);
+}

@@ -9,12 +9,13 @@ struct GpuPixelSlot { uint32_t busy,used,received,complete; NativeGpuPixelHeader
 static GpuPixelSlot *gpuPixels;
 static uint32_t gpuPixelWriter;
 struct GpuPixelWriteGuard { ~GpuPixelWriteGuard(){__atomic_store_n(&gpuPixelWriter,0,__ATOMIC_RELEASE);} };
-static void gpuTraceInit()
+static void gpuTraceInit(bool force)
 {
     unsigned enabled=0,pixels=0;
+    if(native_gpu_trace_enabled())return;  // armed earlier by the witness
     PE_parse_boot_argn("pong_gpu_trace",&enabled,sizeof(enabled));
     PE_parse_boot_argn("pong_gpu_pixels",&pixels,sizeof(pixels));
-    if(enabled!=1)return;
+    if(enabled!=1 && !force)return;
     gpuTrace.slots=static_cast<NativeGpuTraceSlot *>(IOMallocZero(sizeof(NativeGpuTraceSlot)*NativeGpuTraceCapacity));
     if(!gpuTrace.slots)return;
     gpuTrace.capacity=NativeGpuTraceCapacity;
@@ -140,3 +141,6 @@ extern "C" uint32_t native_gpu_pixel_snapshot(void *out,uint32_t bytes)
     }
     return used;
 }
+// THOR WITNESS V234: the panic record reads this ring, so the kernel arms it at start (the
+// witness calls this) instead of relying on a boot-arg.
+extern "C" void native_gpu_trace_arm(void) { if(!native_gpu_trace_enabled())gpuTraceInit(true); }

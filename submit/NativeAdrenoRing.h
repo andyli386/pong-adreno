@@ -31,11 +31,21 @@ struct NativeAdrenoRingCache {
     /* Invalidate the fence page before the CPU reads CP-written values. */
     int (*acquire)(void *,volatile uint32_t *words,size_t bytes);
 };
+/* Optional stack-local diagnostic for one external WaitFence call. All
+ * timestamps are in the board clock's monotonic microseconds. */
+struct NativeAdrenoWaitTrace {
+    uint64_t first_read_us=0, qualified_us=0, acquire_begin_us=0, acquire_end_us=0;
+    uint64_t cp_end_est_us=0, irq_candidate_us=0, submit_us=0;
+    uint32_t first_value=0, qualified_value=0;
+};
 struct NativeAdrenoRingClock {
     void *cookie;
     uint64_t (*now_us)(void *);
     /* Optional; may sleep. Never used before a successful submit. */
     int (*idle)(void *);
+    /* Optional advisory check and pause, armed against the same IRQ generation. */
+    bool (*idle_if_fence_pending)(void *,uint32_t)=nullptr;
+    NativeAdrenoWaitTrace *wait_trace=nullptr;
 };
 enum NativeAdrenoRingFence {
     NativeAdrenoRingFenceComplete = 0,

@@ -9,6 +9,13 @@ struct NativeAdrenoSubmitBuffer {
     uint64_t iova;
     size_t bytes;      /* Complete indirect-buffer range in bytes. */
 };
+/* Optional internal diagnostics, filled only on failure. Index refers to the
+ * original submission records. An absent index identifies a batch-level check. */
+struct NativeAdrenoSubmitReject {
+    const char *check = nullptr;
+    size_t index = SIZE_MAX;
+    size_t mappingBytes = 0;
+};
 /* Coherence samples (int-070): [0] submissions sampled; [1..3] the last one's first IB word through the kernel's cacheable alias,
  * through DRAM before and through DRAM after the CPU cache maintenance of every mapped BO (~0 when unreadable); [4] samples whose
  * three values differ and [5..7] the first such sample. */
@@ -49,15 +56,44 @@ class NativeAdrenoSubmit final {
     int32_t next_priority_=1,next_pid_=0,next_role_=0;
     uint64_t slow_window_=0;unsigned slow_logged_=0;
     uint64_t admission_yields_=0;
+    uint64_t retire_sweep_reads_=0,retire_sweep_slots_=0;
     struct AcquiredWindow {uint64_t start=0,bytes=0;uint32_t completed=0;bool valid=false;};
     AcquiredWindow acquired_[16]{};
+    struct PhaseTiming {
+        unsigned calls=0,mappings=0;
+        unsigned long long bytes=0,total_us=0,max_us=0;
+        unsigned long long largest_bytes=0,largest_iova=0;
+        uint32_t largest_flags=0;
+        NativeAdrenoCacheWork::Sample sample{};
+        void add(uint64_t elapsed,const NativeAdrenoCacheWork &work={})
+        {
+            ++calls;mappings+=work.mappings;bytes+=work.bytes;total_us+=elapsed;
+            if(work.sample) {
+                sample.mappings=work.mappings;
+                sample.bytes=work.bytes;
+            }
+            if(elapsed>max_us)max_us=elapsed;
+            if(work.largest_bytes>largest_bytes) {
+                largest_bytes=work.largest_bytes;
+                largest_iova=work.largest_iova;
+                largest_flags=work.largest_flags;
+            }
+        }
+    };
+    struct ClientTiming {
+        int32_t pid=0;
+        unsigned missing_stamps=0;
+        PhaseTiming publish,acquire,queue,execute;
+    } client_timing_[16]{};
+    ClientTiming *clientTiming(uint32_t context,int32_t pid);
+    void reportClientTiming();
     /* Serialized by the owner; a 128-IB batch must not consume kernel stack
      * with its 1 KiB handle list and 2 KiB packet list. */
     uint64_t scratch_handles_[128]{};
     uint32_t scratch_words_[128*4]{};
     Job *find(uint32_t fence);
     Job *free();
-    IOReturn release(Job &);
+    IOReturn release(Job &,const char *origin,NativeAdrenoWaitTrace *trace=nullptr);
     IOReturn poison();
 public:
     NativeAdrenoSubmit()=default;
@@ -72,14 +108,16 @@ public:
      * reordered. A nonzero IOVA window scopes CPU cache maintenance to that
      * client's complete lease. The caller validates its open queue set. */
     IOReturn submit(const NativeAdrenoSubmitBuffer *,size_t,uint32_t queue,
-        uint32_t *fence,uint64_t window_start=0,uint64_t window_bytes=0);
+        uint32_t *fence,uint64_t window_start=0,uint64_t window_bytes=0,
+        NativeAdrenoSubmitReject *rejection=nullptr);
     bool queueOutstanding(uint32_t queue) const;
     /* Queues [first, first+count): whether any of their jobs is outstanding, and a wait for every one of them (oldest first) that
      * leaves other queues' jobs alone. Each client of the shared ring owns one such range. */
-    bool rangeOutstanding(uint32_t first,uint32_t count) const;
+    /* If requested, snapshot the oldest in-range fence under the device gate. */
+    bool rangeOutstanding(uint32_t first,uint32_t count,uint32_t *oldest=nullptr) const;
     IOReturn waitRange(uint32_t first,uint32_t count,const NativeAdrenoRingClock *,uint32_t timeout_us);
-    /* Retires (without waiting) every job whose fence the CP has already passed, so completed work never pins buffers or
-     * job slots just because nobody called wait(). */
+    /* Retires jobs up to one observed CP timestamp without sleeping. Jobs
+     * completing during the sweep remain pinned until the next observation. */
     IOReturn retireCompleted();
     /* Waits for every outstanding job in submission order and retires its references. */
     IOReturn waitAll(const NativeAdrenoRingClock *,uint32_t timeout_us);

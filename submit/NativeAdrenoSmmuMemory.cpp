@@ -3,7 +3,7 @@
 static int publishTable(void *cookie,volatile uint64_t *page,size_t bytes)
 {
     auto *memory=static_cast<NativeAdrenoMemory *>(cookie);
-    if(!memory || !page || bytes!=4096 || ((uintptr_t)page&4095) ||
+    if(!memory || !page || !bytes || (bytes&4095) || bytes>ArmSmmu4KMaxPublishPages*4096u || ((uintptr_t)page&4095) ||
         (uintptr_t)page<(uintptr_t)memory->mapping())return 1;
     uintptr_t offset=(uintptr_t)page-(uintptr_t)memory->mapping();
     if(offset>memory->bytes() || bytes>memory->bytes()-offset)return 1;

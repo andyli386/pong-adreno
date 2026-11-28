@@ -319,6 +319,25 @@ bool NativeAdrenoRing::fencePending(uint32_t fence) const
     const uint32_t retired=__atomic_load_n(fence_+1,__ATOMIC_ACQUIRE);
     return retired<=submitted && retired<fence;
 }
+#if PONG_GUEST_22H374
+static void recordWaitRead(const NativeAdrenoRingClock *clock, uint32_t target, uint32_t value)
+{
+    if (!clock || !clock->wait_trace || !clock->now_us) return;
+    auto &trace = *clock->wait_trace;
+    if (!trace.first_read_us || (value >= target && !trace.qualified_us)) {
+        const uint64_t now = clock->now_us(clock->cookie);
+        if (!trace.first_read_us) {
+            trace.first_read_us = now;
+            trace.first_value = value;
+        }
+        if (value >= target && !trace.qualified_us) {
+            trace.qualified_us = now;
+            trace.qualified_value = value;
+        }
+    }
+}
+#endif
+
 NativeAdrenoRingFence NativeAdrenoRing::observeFence(uint32_t fence,
     const NativeAdrenoRingClock *clock,uint32_t timeout_us,uint32_t *observed)
 {
@@ -331,6 +350,9 @@ NativeAdrenoRingFence NativeAdrenoRing::observeFence(uint32_t fence,
         const uint32_t value=fence_[1];
         if(observed)*observed=value;
         if(value>seqno_) {poison();return NativeAdrenoRingFencePoisoned;}
+#if PONG_GUEST_22H374
+        recordWaitRead(clock, fence, value);
+#endif
         if(value>=fence)return NativeAdrenoRingFenceComplete;
         if(!clock || !clock->now_us)return NativeAdrenoRingFenceTimeout;
         if(clock->now_us(clock->cookie)-start>=timeout_us)return NativeAdrenoRingFenceTimeout;
@@ -348,6 +370,9 @@ NativeAdrenoRingFence NativeAdrenoRing::wait(uint32_t fence,const NativeAdrenoRi
         if(cache_.acquire(cache_.cookie,fence_,fence_bytes_)) {poison();return NativeAdrenoRingFencePoisoned;}
         const uint32_t value=fence_[1];
         if(observed)*observed=value;
+#if PONG_GUEST_22H374
+        if (value <= seqno_) recordWaitRead(clock, fence, value);
+#endif
         if(value>=fence) {if(value>seqno_) {poison();return NativeAdrenoRingFencePoisoned;}completed_=value;
             return NativeAdrenoRingFenceComplete;}
         if(!clock || !clock->now_us)return NativeAdrenoRingFenceTimeout;

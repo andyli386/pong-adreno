@@ -116,6 +116,16 @@ ArmSmmu4KStatus ArmSmmu4KLiveMapContextBatchExclusive(const ArmSmmu4KIo *,unsign
     const ArmSmmu4KLiveRegion *upper,unsigned change_upper,
     const ArmSmmu4KLiveVisibility *,const ArmSmmu4KRange *changes,size_t change_count,
     unsigned poll_budget,ArmSmmu4KLiveResult *);
+/* Opt-in for a single contiguous CPU/physical table pool with uniform cache
+ * attributes. The callback accepts 1..16 adjacent pages and returns success
+ * only after every page is visible. The exclusivity proof for map=1 is the
+ * same as LiveMapContextBatchExclusive; other callers pass exclusive=0. */
+enum {ArmSmmu4KMaxPublishPages=16};
+ArmSmmu4KStatus ArmSmmu4KLiveUpdateContextBatchRuns(const ArmSmmu4KIo *,unsigned bank,
+    const ArmSmmu4KContextConfig *,const ArmSmmu4KLiveRegion *lower,
+    const ArmSmmu4KLiveRegion *upper,unsigned change_upper,
+    const ArmSmmu4KLiveVisibility *,const ArmSmmu4KRange *changes,size_t count,
+    unsigned map,unsigned exclusive,unsigned poll_budget,ArmSmmu4KLiveResult *);
 #ifdef __cplusplus
 }
 #endif

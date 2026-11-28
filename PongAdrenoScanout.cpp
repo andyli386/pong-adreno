@@ -4,6 +4,7 @@
  * or submission scanout_gate. Only a real completed GPU copy retires a frame.
  */
 #include "PongAdrenoScanout.h"
+#include "ThorSoftwareDisplayPolicy.h"
 #define NATIVE_GPU_TRACE_OPTIONAL
 #include "submit/NativeGpuTrace.h"
 #include <IOKit/IOLib.h>
@@ -18,6 +19,9 @@ IOMemoryDescriptor *scanout;
 task_t client;
 PongScanoutModeInfo mode{};
 bool waiting=false,workerReady=false,poisoned=false,idleNotify=false;
+// Only an overdue, delivered frame with its original client still attached
+// may be released by a later definitive completion for the same sequence.
+bool awaitingLateCompletion=false;
 uint64_t sequence=0,completed=0,sourceUse=0;
 uint32_t nextSource=1;
 struct Source {IOMemoryDescriptor *owner=nullptr,*memory=nullptr;IOMemoryMap *map=nullptr;
@@ -42,6 +46,7 @@ uint64_t deadline(unsigned ms){uint64_t d;clock_interval_to_deadline(ms,kMillise
 }
 extern "C" void pong_scanout_initialize(uint64_t address,size_t bytes,uint32_t stride,uint32_t width,uint32_t height)
 {
+    if (pongThorSoftwareDisplay()) return;
     unsigned enabled=0;
     if(scanout_gate || !PE_parse_boot_argn("pong_gpu_scanout",&enabled,sizeof(enabled)) || enabled!=1)return;
     if(!address || (address&4095) || !width || !height || stride<uint64_t(width)*4 ||
@@ -81,7 +86,7 @@ extern "C" void pong_scanout_disconnect(task_t owner)
     if(!scanout_gate)return;
     IOLockLock(scanout_gate);
     if(client==owner) {
-        waiting=false;workerReady=false;
+        waiting=false;workerReady=false;awaitingLateCompletion=false;
         if(pending.offered && pending.delivered && !pending.done) {
             poisoned=true; // unknown DMA lifetime: retain source/mapping.
             note("client closed with outstanding GPU copy; retain pages",pending.id,kIOReturnAborted);
@@ -119,7 +124,8 @@ extern "C" IOReturn pong_scanout_call(task_t owner,unsigned op,const void *in,si
 {
     if(!scanout_gate)return kIOReturnNotReady;
     IOLockLock(scanout_gate);
-    if(client!=owner || poisoned){IOLockUnlock(scanout_gate);return kIOReturnNotReady;}
+    const bool lateFence=awaitingLateCompletion && op==PongScanoutComplete;
+    if(client!=owner || (poisoned && !lateFence)){IOLockUnlock(scanout_gate);return kIOReturnNotReady;}
     if(op==PongScanoutResetSources && !inBytes && !outBytes) {
         // The matching presenter has already dropped its imports and drained
         // their autorelease pool. Stop new offers before checking retirement.
@@ -140,6 +146,15 @@ extern "C" IOReturn pong_scanout_call(task_t owner,unsigned op,const void *in,si
         pending.status=q.status;pending.done=true;
         if(q.status==PongScanoutNotSubmitted)workerReady=false;
         if(q.status && q.status!=PongScanoutNotSubmitted)poisoned=true;
+        if(lateFence) {
+            awaitingLateCompletion=false;
+            if(!q.status || q.status==PongScanoutNotSubmitted) {
+                // The producer already returned. Its source cache still owns
+                // the mapping, and no new offers were possible in quarantine.
+                pending={};poisoned=false;
+                note("overdue GPU frame retired",q.sequence,q.status);
+            }
+        }
         IOLockWakeup(scanout_gate,&pending,false);IOLockUnlock(scanout_gate);return kIOReturnSuccess;
     }
     if(op!=PongScanoutWait || !in || inBytes!=sizeof(PongScanoutWaitInfo) || !out || outBytes!=sizeof(PongScanoutFrame)) {
@@ -148,8 +163,14 @@ extern "C" IOReturn pong_scanout_call(task_t owner,unsigned op,const void *in,si
     if(waiting){IOLockUnlock(scanout_gate);return kIOReturnBusy;}
     uint64_t ms=static_cast<const PongScanoutWaitInfo *>(in)->timeout_ms;
     const uint64_t until=deadline(unsigned(ms>1000?1000:ms));waiting=true;workerReady=true;
+    IOLockWakeup(scanout_gate,&pending,false);
     while(client==owner && !poisoned && !idleNotify && (!pending.offered || pending.delivered)) {
-        if(IOLockSleepDeadline(scanout_gate,&pending,until,THREAD_ABORTSAFE)!=THREAD_AWAKENED) {
+        const wait_result_t result = IOLockSleepDeadline(scanout_gate,&pending,until,THREAD_ABORTSAFE);
+        // An offer can arrive before a timed-out waiter reacquires the lock.
+        if(result == THREAD_TIMED_OUT && pending.offered && !pending.delivered) {
+            break;
+        }
+        if(result != THREAD_AWAKENED) {
             waiting=false;IOLockUnlock(scanout_gate);return kIOReturnTimeout;
         }
     }
@@ -177,6 +198,8 @@ extern "C" int pong_scanout_frame(IOMemoryDescriptor *source,size_t offset,uint3
     if(!scanout_gate || !source || stride<uint64_t(width)*4 || width!=mode.width || height!=mode.height || (offset&4095))return 0;
     IOLockLock(scanout_gate);
     if(poisoned){IOLockUnlock(scanout_gate);return 2;}
+    // A registered worker can claim an offer on its next Wait. The source
+    // stays owned by this pending sequence until the caller retires it.
     if(!client || !workerReady || pending.offered){IOLockUnlock(scanout_gate);return 0;}
     size_t bytes=(size_t(stride)*height+4095)&~size_t(4095);
     if(offset>source->getLength() || bytes>source->getLength()-offset){IOLockUnlock(scanout_gate);return 0;}
@@ -198,10 +221,22 @@ extern "C" int pong_scanout_frame(IOMemoryDescriptor *source,size_t offset,uint3
     pending={true,false,false,++sequence,0,slot->memory,slot->map,stride,slot};
     gpuTraceEvent(GpuTraceDisplay,0,pending.id,7,uint64_t(uintptr_t(source)),0,0,slot->generation,0,0,1);
     gpuTraceEvent(GpuTraceDisplaySurface,0,pending.id,0,width,height,stride,mode.format,bytes,slot->memory->getLength());
-    IOLockWakeup(scanout_gate,&pending,false);const uint64_t until=deadline(2000);
-    while(!pending.done && !poisoned)
-        if(IOLockSleepDeadline(scanout_gate,&pending,until,THREAD_UNINT)!=THREAD_AWAKENED)break;
+    // An unclaimed frame cannot be in use by the GPU. Limit that handoff
+    // to 8 ms (one 120 Hz period is 8.33 ms), including a worker between
+    // Wait calls. Recheck delivery under the gate before allowing CPU copy.
+    const uint64_t claimUntil=deadline(8);
+    const uint64_t retireUntil=deadline(2000);
+    IOLockWakeup(scanout_gate,&pending,false);
+    while(!pending.delivered && !pending.done && !poisoned) {
+        if(IOLockSleepDeadline(scanout_gate,&pending,claimUntil,THREAD_UNINT)!=THREAD_AWAKENED)break;
+    }
+    // Once delivered, the worker can submit DMA. Only confirmed completion
+    // or its explicit not-submitted result permits retiring the source.
+    while(pending.delivered && !pending.done && !poisoned) {
+        if(IOLockSleepDeadline(scanout_gate,&pending,retireUntil,THREAD_UNINT)!=THREAD_AWAKENED)break;
+    }
     if(pending.delivered && (!pending.done || (pending.status && pending.status!=PongScanoutNotSubmitted))) {
+        awaitingLateCompletion=!poisoned && !pending.done && client;
         poisoned=true;note("GPU copy not retired; retain pages and previous frame",pending.id,pending.status?:kIOReturnTimeout);
         IOLockUnlock(scanout_gate);return 2;
     }
