@@ -14,6 +14,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOUserClient.h>
 #include <string.h>
@@ -2010,14 +2011,25 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     const bool thor=PE_parse_boot_argn("arp0",board,sizeof board) && !strcmp(board,"thor");
     if(thor) {
         unsigned parallel_cache=0;
-        const bool requested=PE_parse_boot_argn("pong_gpu_cache_parallel",&parallel_cache,sizeof parallel_cache) &&
-            parallel_cache==1;
+        // v258 (Thor): /chosen thor-gpu-cache-parallel = 1 asks for the parallel walk as well.  The command
+        // line of the boot is full (1005 of its 1023 bytes), so the switch of this experiment lives in the
+        // device tree, where the other thor-* switches are.
+        uint32_t chosen_parallel=0;
+        IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);
+        auto data=chosen?OSDynamicCast(OSData,chosen->getProperty("thor-gpu-cache-parallel")):nullptr;
+        if(data&&data->getLength()==sizeof chosen_parallel)
+            memcpy(&chosen_parallel,data->getBytesNoCopy(),sizeof chosen_parallel);
+        if(chosen)chosen->release();
+        const bool requested=(PE_parse_boot_argn("pong_gpu_cache_parallel",&parallel_cache,sizeof parallel_cache) &&
+            parallel_cache==1) || chosen_parallel==1;
         // Use the existing synchronous cache walk unless parallel dispatch is
         // explicitly requested. Once claimed, worker CMO must finish before
         // the caller can release its stack record or the pinned memory.
         const bool ready=requested && NativeAdrenoStartParallelCacheWorker();
         IOLog("PONG GPU CACHE WORKER V173: mode=%s requested=%u\n",
-            ready?"parallel":"single",requested?1u:0u);
+            ready?"parallel":"single",requested?1u:0);
+        if(chosen_parallel==1)
+            IOLog("PONG GPU CACHE WORKER V258: /chosen thor-gpu-cache-parallel asks for the parallel walk\n");
     }
     if(prewarm && thor) {
         g.demand_spare=prewarm==2;
