@@ -73,6 +73,15 @@ IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *,size
     NativeAdrenoCacheOperation,size_t prepared_bytes=0,bool parallel_disjoint=false);
 bool NativeAdrenoStartParallelCacheWorker();
 bool NativeAdrenoParallelCacheWorkerReady();
+/* v267 (Thor): one phase of a submit's cache maintenance over several lanes (NativeAdrenoCacheLanes.h): the caller and up to
+ * three thread calls take the memories to maintain one at a time, so the phase takes a quarter of the time on the thread that
+ * waits for it.  start() is called once, when /chosen asks for the lanes.  Run() returns false when the lanes are not started,
+ * when fewer than two memories or less than 4 MiB are to be maintained, or when another caller holds them: the caller then
+ * maintains the memories itself. */
+constexpr unsigned NativeAdrenoCacheLanesMost = 4;   /* the lanes at the most: the caller and three thread calls */
+bool NativeAdrenoStartCacheLanes();
+bool NativeAdrenoCacheLanesRun(void **items,size_t count,size_t bytes,int (*maintain)(void *context,void *item),void *context,
+    IOReturn &status);
 /* Every CPU mapping of the spans' pages becomes write-combined (true) or takes the default cacheable attribute again (false). */
 IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *,size_t count,bool write_combined);
 /* int-100 found a write-combined BO's page back at the default (cacheable) attribute with dirty IB lines: XNU's view machinery sets a page's

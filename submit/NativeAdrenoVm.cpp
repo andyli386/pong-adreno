@@ -398,28 +398,61 @@ IOReturn NativeAdrenoVm::invalidateTlb()
     const ArmSmmu4KStatus status=ArmSmmu4KSynchronizeOwnedContext(&io_,streams_->bank,context_,budget_,&r);
     return status?fail(status):kIOReturnSuccess;
 }
+/* v267 (Thor): the lanes of one phase.  Without a timing record to keep (work is null) the memories a phase maintains are
+ * collected first, and with at least two of them they are maintained over the lanes at once (NativeAdrenoCacheLanes.h): in
+ * the log of v266 one phase of the render server held 37 surfaces (362 MiB) and took 5.9 ms on the thread that submits.
+ * When the lanes refuse (they are not started, the work is less than two memories or 4 MiB, or another caller holds them)
+ * the caller maintains what it collected itself, as before.  With a record to keep, and for the memories beyond the lanes'
+ * table, the way is the single lane of before. */
+constexpr size_t kCacheLaneItems=96;
+static int publishOne(void *context,void *item)
+{
+    auto *vm=static_cast<NativeAdrenoVm *>(context);
+    auto *memory=static_cast<NativeAdrenoMemory *>(item);
+    return memory->publishForDevice(0,memory->bytes(),true,!vm->writeCombinedTrusted(),nullptr);
+}
+static int acquireOne(void *,void *item)
+{
+    auto *memory=static_cast<NativeAdrenoMemory *>(item);
+    return memory->acquireDeviceWrites(0,memory->bytes(),nullptr);
+}
 IOReturn NativeAdrenoVm::publishMapped(uint64_t window_start,uint64_t window_bytes,NativeAdrenoCacheWork *work)
 {
     if(!attached_ || poisoned_)return kIOReturnNotReady;
     if(window_bytes && window_start>UINT64_MAX-window_bytes)return kIOReturnBadArgument;
     const size_t total=order_count_[0]+order_count_[1];
+    NativeAdrenoMemory *items[kCacheLaneItems];
+    size_t count=0,bytes=0;
     for(size_t i=window_bytes?orderAt(0,window_start):0;i<total;++i) {
         const Mapping &m=mappings_[order_[i]];
         if(window_bytes && (m.upper || m.iova>=window_start+window_bytes))break;
         if(!m.memory || !inWindow(m.iova,m.memory->bytes(),window_start,window_bytes))continue;
         if(coherentMapping(m.writeback) || importedUntouched(m.memory) || m.memory->explicitSync()) {native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+1;continue;}
         const uint64_t prior=work?work->bytes:0;
+        if(!work && count<kCacheLaneItems) {
+            items[count++]=m.memory;
+            bytes+=m.memory->bytes();
+            continue;
+        }
         if(m.memory->publishForDevice(0,m.memory->bytes(),true,distrust_write_combined_,work))return fail(ArmSmmu4KIoError);
         if(work && work->bytes!=prior)work->noteMapping(prior,m.iova,m.permissions |
             (m.memory->imported()?0x100u:0u) | (m.memory->writeCombined()?0x200u:0u));
     }
-    return kIOReturnSuccess;
+    IOReturn status=kIOReturnSuccess;
+    if(count && !NativeAdrenoCacheLanesRun(reinterpret_cast<void **>(items),count,bytes,publishOne,this,status)) {
+        for(size_t i=0;i<count;++i)
+            if(items[i]->publishForDevice(0,items[i]->bytes(),true,distrust_write_combined_,nullptr))return fail(ArmSmmu4KIoError);
+        return kIOReturnSuccess;
+    }
+    return status?fail(ArmSmmu4KIoError):kIOReturnSuccess;
 }
 IOReturn NativeAdrenoVm::acquireImported(uint64_t window_start,uint64_t window_bytes,NativeAdrenoCacheWork *work)
 {
     if(!attached_ || poisoned_)return kIOReturnNotReady;
     if(window_bytes && window_start>UINT64_MAX-window_bytes)return kIOReturnBadArgument;
     const size_t total=order_count_[0]+order_count_[1];
+    NativeAdrenoMemory *items[kCacheLaneItems];
+    size_t count=0,bytes=0;
     for(size_t i=window_bytes?orderAt(0,window_start):0;i<total;++i) {
         const Mapping &m=mappings_[order_[i]];
         if(window_bytes && (m.upper || m.iova>=window_start+window_bytes))break;
@@ -427,11 +460,22 @@ IOReturn NativeAdrenoVm::acquireImported(uint64_t window_start,uint64_t window_b
             !inWindow(m.iova,m.memory->bytes(),window_start,window_bytes))continue;
         if(coherentMapping(m.writeback) || importedUntouched(m.memory) || m.memory->explicitAcquire()) {native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+1;continue;}
         const uint64_t prior=work?work->bytes:0;
+        if(!work && count<kCacheLaneItems) {
+            items[count++]=m.memory;
+            bytes+=m.memory->bytes();
+            continue;
+        }
         if(m.memory->acquireDeviceWrites(0,m.memory->bytes(),work))return fail(ArmSmmu4KIoError);
         if(work && work->bytes!=prior)work->noteMapping(prior,m.iova,m.permissions |
             (m.memory->imported()?0x100u:0u) | (m.memory->writeCombined()?0x200u:0u));
     }
-    return kIOReturnSuccess;
+    IOReturn status=kIOReturnSuccess;
+    if(count && !NativeAdrenoCacheLanesRun(reinterpret_cast<void **>(items),count,bytes,acquireOne,this,status)) {
+        for(size_t i=0;i<count;++i)
+            if(items[i]->acquireDeviceWrites(0,items[i]->bytes(),nullptr))return fail(ArmSmmu4KIoError);
+        return kIOReturnSuccess;
+    }
+    return status?fail(ArmSmmu4KIoError):kIOReturnSuccess;
 }
 IOReturn NativeAdrenoVm::sampleWord(uint64_t iova,uint32_t *cached,uint32_t *dram) const
 {

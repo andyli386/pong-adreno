@@ -2030,6 +2030,19 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
             ready?"parallel":"single",requested?1u:0);
         if(chosen_parallel==1)
             IOLog("PONG GPU CACHE WORKER V258: /chosen thor-gpu-cache-parallel asks for the parallel walk\n");
+        // v267 (Thor): /chosen thor-gpu-cache-lanes = 4 asks for one phase of a submit's cache maintenance over four
+        // lanes (the caller and three thread calls: NativeAdrenoCacheLanes.h).  In the log of v266 a phase of the
+        // render server held 37 surfaces (362 MiB) and took 5.9 ms on the thread that submits; two phases took
+        // 12 ms of the 16.7 ms a 60 Hz frame has.
+        uint32_t chosen_lanes=0;
+        chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);
+        data=chosen?OSDynamicCast(OSData,chosen->getProperty("thor-gpu-cache-lanes")):nullptr;
+        if(data&&data->getLength()==sizeof chosen_lanes)
+            memcpy(&chosen_lanes,data->getBytesNoCopy(),sizeof chosen_lanes);
+        if(chosen)chosen->release();
+        const bool lanesReady=chosen_lanes==NativeAdrenoCacheLanesMost && NativeAdrenoStartCacheLanes();
+        IOLog("PONG GPU CACHE LANES V267: mode=%s requested=%u\n",
+            lanesReady?"lanes":"single",chosen_lanes);
     }
     if(prewarm && thor) {
         g.demand_spare=prewarm==2;

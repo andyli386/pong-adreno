@@ -411,6 +411,64 @@ IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans
     }
     return kIOReturnSuccess;
 }
+
+/* ---- v267 (Thor): one phase of a submit's cache maintenance over several lanes ---------------------------- */
+/* The primitives the algorithm of NativeAdrenoCacheLanes.h is written against: an IOLock and three thread calls at
+ * kernel-high priority.  The lines between them are the header's; thor/tests/cachelanes compiles the same header over a
+ * std::mutex and threads. */
+extern "C" {volatile uint64_t native_adreno_cache_lane_stats[5];}   /* phases in the lanes, refused, memories in the lanes, the
+    * longest phase in ns, phases' time in the lanes in ns in all */
+static IOLock *cacheLaneLock=nullptr;
+static thread_call_t cacheLaneCalls[3]{};
+static bool cacheLaneReady=false;
+static void cacheLaneThread(thread_call_param_t,thread_call_param_t);   /* made below, after the header */
+static bool NativeAdrenoLaneReady() {return __atomic_load_n(&cacheLaneReady,__ATOMIC_ACQUIRE);}
+static void NativeAdrenoLaneLock() {IOLockLock(cacheLaneLock);}
+static void NativeAdrenoLaneUnlock() {IOLockUnlock(cacheLaneLock);}
+static bool NativeAdrenoLaneTryLock() {return IOLockTryLock(cacheLaneLock);}
+static void NativeAdrenoLaneSleep(void *event) {IOLockSleep(cacheLaneLock,event,THREAD_UNINT);}
+static void NativeAdrenoLaneWake(void *event) {IOLockWakeup(cacheLaneLock,event,true);}
+static void NativeAdrenoLaneBarrier() {__asm__ volatile("dsb sy":::"memory");}
+static void NativeAdrenoLaneDispatch(unsigned worker) {if(worker<3)(void)thread_call_enter(cacheLaneCalls[worker]);}
+#include "NativeAdrenoCacheLanes.h"
+static_assert(NativeAdrenoCacheLanes::most-1==3 && NativeAdrenoCacheLanes::most==NativeAdrenoCacheLanesMost,"three thread calls");
+static void cacheLaneThread(thread_call_param_t,thread_call_param_t) {NativeAdrenoCacheLanes::worker();}
+
+bool NativeAdrenoStartCacheLanes()
+{
+    if(__atomic_load_n(&cacheLaneReady,__ATOMIC_ACQUIRE))return true;
+    auto *lock=IOLockAlloc();
+    if(!lock)return false;
+    thread_call_t calls[3]{};
+    for(auto &call:calls) {
+        call=thread_call_allocate_with_options(cacheLaneThread,nullptr,THREAD_CALL_PRIORITY_KERNEL_HIGH,THREAD_CALL_OPTIONS_ONCE);
+        if(!call) {
+            for(auto made:calls)if(made)thread_call_free(made);
+            IOLockFree(lock);
+            return false;
+        }
+    }
+    for(unsigned i=0;i<3;++i)cacheLaneCalls[i]=calls[i];
+    cacheLaneLock=lock;
+    __atomic_store_n(&cacheLaneReady,true,__ATOMIC_RELEASE);
+    return true;
+}
+
+bool NativeAdrenoCacheLanesRun(void **items,size_t count,size_t bytes,int (*maintain)(void *context,void *item),void *context,
+    IOReturn &status)
+{
+    const uint64_t began=mach_absolute_time();
+    const bool ran=NativeAdrenoCacheLanes::start(items,count,bytes,maintain,context,status);
+    __atomic_fetch_add(&native_adreno_cache_lane_stats[ran?0:1],1,__ATOMIC_RELAXED);
+    if(!ran)return false;
+    uint64_t ns=0;
+    absolutetime_to_nanoseconds(mach_absolute_time()-began,&ns);
+    __atomic_fetch_add(&native_adreno_cache_lane_stats[2],count,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&native_adreno_cache_lane_stats[4],ns,__ATOMIC_RELAXED);
+    uint64_t longest=__atomic_load_n(&native_adreno_cache_lane_stats[3],__ATOMIC_RELAXED);
+    while(ns>longest && !__atomic_compare_exchange_n(&native_adreno_cache_lane_stats[3],&longest,ns,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
+    return true;
+}
 /* A user BO's pages become Normal non-cacheable (write-combined) for every CPU mapping the pmap tracks: the kernel's own mapping and each
  * client view. The views did not get the cache mode their mapping asked for (int-070: Turnip's write-combine view left IB words in a CPU
  * cache line), but they do take the page's own attribute. That is the Linux msm model for its WC BOs: CPU writes reach DRAM, the GPU's

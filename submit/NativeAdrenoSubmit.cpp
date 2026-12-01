@@ -18,6 +18,7 @@ extern "C" volatile uint64_t native_adreno_explicit_sync_stats[3];
 extern "C" volatile uint64_t native_adreno_cache_batches[3];
 extern "C" volatile uint64_t native_adreno_host_batch_stats[5];
 extern "C" volatile uint64_t native_adreno_vm_phase_us[2][8],native_adreno_cache_stats[5],native_adreno_reassert_ticks;
+extern "C" volatile uint64_t native_adreno_cache_lane_stats[5];
 
 /* CP_INDIRECT_BUFFER is opcode 0x3f with a 3-word payload: 64-bit GPU address
  * and IB_SIZE in dwords (bits 0..19), exactly as the pinned adreno_pm4.xml
@@ -439,6 +440,11 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
             (unsigned long long)native_adreno_cache_batches[0],(unsigned long long)native_adreno_cache_batches[1],
             (unsigned long long)native_adreno_cache_batches[2]);
         IOLog("[gpu acquire] handoffs=%u duplicate-retirements-skipped=%u\n",native_adreno_acquire_batches[0],native_adreno_acquire_batches[1]);
+        // v267 (Thor): the phases of a submit's cache maintenance that ran over the lanes
+        IOLog("PONG GPU CACHE LANES V267: phases=%llu refused=%llu memories=%llu longest_us=%llu total_us=%llu\n",
+            (unsigned long long)native_adreno_cache_lane_stats[0],(unsigned long long)native_adreno_cache_lane_stats[1],
+            (unsigned long long)native_adreno_cache_lane_stats[2],(unsigned long long)(native_adreno_cache_lane_stats[3]/1000),
+            (unsigned long long)(native_adreno_cache_lane_stats[4]/1000));
         IOLog("PONG GPU SWEEP V167: fence_reads=%llu active_slots=%llu\n",
             static_cast<unsigned long long>(retire_sweep_reads_),
             static_cast<unsigned long long>(retire_sweep_slots_));
