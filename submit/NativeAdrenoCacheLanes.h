@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-/* NativeAdrenoCacheLanes.h (Thor, v267): one phase of a submit's cache maintenance over several lanes.
+/* NativeAdrenoCacheLanes.h (Thor, v267; v268: a lane number for each lane): one phase of a submit's cache maintenance
+ * over several lanes.
  *
  * A submit maintains every imported surface the client's scope names: it publishes each one before the GPU reads and
  * acquires each writable one after the GPU wrote.  In the log of v266 the render server's one phase held 37 surfaces
@@ -25,9 +26,10 @@ constexpr size_t bytesPerLane = 4u << 20;   /* a lane is worth a thread call for
 struct Job {
 	void **items;                           /* pinned by the caller until start() returns */
 	size_t count;
-	int (*maintain)(void *context, void *item);
+	int (*maintain)(void *context, void *item, unsigned lane);   /* the caller is lane 0, a worker 1, 2 or 3 */
 	void *context;
 	uint32_t next;                          /* the next item to take (atomic) */
+	uint32_t joined;                        /* workers that took a lane (atomic): at most most - 1 */
 	uint32_t active;                        /* lanes still running, the caller included (atomic) */
 	volatile int status;                    /* the first failure (atomic): every lane stops taking items */
 };
@@ -36,13 +38,13 @@ static Job *current;                       /* the job lanes may join: under the 
 
 /* One lane: items until there are none or one failed. */
 static inline void
-run(Job &job)
+run(Job &job, unsigned lane)
 {
 	for (;;) {
 		if (__atomic_load_n(&job.status, __ATOMIC_RELAXED)) break;
 		const uint32_t i = __atomic_fetch_add(&job.next, 1, __ATOMIC_RELAXED);
 		if (i >= job.count) break;
-		const int status = job.maintain(job.context, job.items[i]);
+		const int status = job.maintain(job.context, job.items[i], lane);
 		if (status) {
 			int first = 0;
 			(void)__atomic_compare_exchange_n(&job.status, &first, status, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
@@ -59,13 +61,20 @@ worker()
 {
 	NativeAdrenoLaneLock();
 	Job *job = current;
-	if (job) (void)__atomic_fetch_add(&job->active, 1, __ATOMIC_RELAXED);
-	NativeAdrenoLaneUnlock();
-	if (!job) return;
-	run(*job);
-	NativeAdrenoLaneLock();
-	/* The caller holds one count for as long as it waits: the lane that brings the count back to 1 wakes it. */
-	if (__atomic_fetch_sub(&job->active, 1, __ATOMIC_RELAXED) == 2) NativeAdrenoLaneWake(&job->active);
+	if (job) {
+		/* A lane of its own (1 to most - 1): a worker more than that (a thread call that runs again after a phase
+		 * ended) finds no lane and leaves without being counted. */
+		const uint32_t taken = __atomic_fetch_add(&job->joined, 1, __ATOMIC_RELAXED);
+		if (taken + 1 < most) {
+			const unsigned lane = taken + 1;
+			(void)__atomic_fetch_add(&job->active, 1, __ATOMIC_RELAXED);
+			NativeAdrenoLaneUnlock();
+			run(*job, lane);
+			NativeAdrenoLaneLock();
+			/* The caller holds one count for as long as it waits: the lane that brings the count back to 1 wakes it. */
+			if (__atomic_fetch_sub(&job->active, 1, __ATOMIC_RELAXED) == 2) NativeAdrenoLaneWake(&job->active);
+		}
+	}
 	NativeAdrenoLaneUnlock();
 }
 
@@ -85,7 +94,8 @@ workersFor(size_t count, size_t bytes)
  * finished.  Returns false when the lanes are not available (not started, or another caller holds them): the caller
  * then does the work itself, as it did before.  With no worker due it returns false too: nothing is gained there. */
 static inline bool
-start(void **items, size_t count, size_t bytes, int (*maintain)(void *context, void *item), void *context, int &status)
+start(void **items, size_t count, size_t bytes, int (*maintain)(void *context, void *item, unsigned lane), void *context,
+    int &status)
 {
 	if (!NativeAdrenoLaneReady() || !NativeAdrenoLaneTryLock()) return false;
 	if (current) {
@@ -107,7 +117,7 @@ start(void **items, size_t count, size_t bytes, int (*maintain)(void *context, v
 	current = &job;
 	for (unsigned i = 0; i < workers; ++i) NativeAdrenoLaneDispatch(i);
 	NativeAdrenoLaneUnlock();
-	run(job);
+	run(job, 0);
 	NativeAdrenoLaneLock();
 	/* The caller's own count stays until here: 1 means every worker that joined has finished. */
 	while (__atomic_load_n(&job.active, __ATOMIC_ACQUIRE) != 1) NativeAdrenoLaneSleep(&job.active);

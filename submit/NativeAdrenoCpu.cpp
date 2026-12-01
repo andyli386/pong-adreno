@@ -454,8 +454,8 @@ bool NativeAdrenoStartCacheLanes()
     return true;
 }
 
-bool NativeAdrenoCacheLanesRun(void **items,size_t count,size_t bytes,int (*maintain)(void *context,void *item),void *context,
-    IOReturn &status)
+bool NativeAdrenoCacheLanesRun(void **items,size_t count,size_t bytes,int (*maintain)(void *context,void *item,unsigned lane),
+    void *context,IOReturn &status)
 {
     const uint64_t began=mach_absolute_time();
     const bool ran=NativeAdrenoCacheLanes::start(items,count,bytes,maintain,context,status);

@@ -398,23 +398,42 @@ IOReturn NativeAdrenoVm::invalidateTlb()
     const ArmSmmu4KStatus status=ArmSmmu4KSynchronizeOwnedContext(&io_,streams_->bank,context_,budget_,&r);
     return status?fail(status):kIOReturnSuccess;
 }
-/* v267 (Thor): the lanes of one phase.  Without a timing record to keep (work is null) the memories a phase maintains are
- * collected first, and with at least two of them they are maintained over the lanes at once (NativeAdrenoCacheLanes.h): in
- * the log of v266 one phase of the render server held 37 surfaces (362 MiB) and took 5.9 ms on the thread that submits.
- * When the lanes refuse (they are not started, the work is less than two memories or 4 MiB, or another caller holds them)
- * the caller maintains what it collected itself, as before.  With a record to keep, and for the memories beyond the lanes'
- * table, the way is the single lane of before. */
+/* v267 and v268 (Thor): the lanes of one phase.  Without a timing sample to keep (a sample needs every mapping's place
+ * in the walk) the memories a phase maintains are collected first, and with at least two of them they are maintained
+ * over the lanes at once (NativeAdrenoCacheLanes.h): in the log of v266 one phase of the render server held 37 surfaces
+ * (362 MiB) and took 5.9 ms on the thread that submits.  v268: the lanes run in every phase without a sample; v267 gave
+ * them only phases without a timing record, and the driver keeps one for every submit, so on the phone of v267 no
+ * phase ever went through the lanes.  When the lanes refuse (they are not started, the work is less than two memories
+ * or 4 MiB, or another caller holds them) the caller maintains what it collected itself, as before.  With a sample to
+ * keep, and for the memories beyond the lanes' table, the way is the single lane of before. */
 constexpr size_t kCacheLaneItems=96;
-static int publishOne(void *context,void *item)
+/* What the lanes maintained: a record a lane, summed into the phase's timing record after the lanes are done. */
+struct NativeAdrenoLaneWork {
+    NativeAdrenoVm *vm;
+    bool include_write_combined;
+    NativeAdrenoCacheWork lane[NativeAdrenoCacheLanesMost];
+};
+static int publishOne(void *context,void *item,unsigned lane)
 {
-    auto *vm=static_cast<NativeAdrenoVm *>(context);
+    auto *work=static_cast<NativeAdrenoLaneWork *>(context);
     auto *memory=static_cast<NativeAdrenoMemory *>(item);
-    return memory->publishForDevice(0,memory->bytes(),true,!vm->writeCombinedTrusted(),nullptr);
+    return memory->publishForDevice(0,memory->bytes(),true,work->include_write_combined,
+        lane<NativeAdrenoCacheLanesMost?&work->lane[lane]:nullptr);
 }
-static int acquireOne(void *,void *item)
+static int acquireOne(void *context,void *item,unsigned lane)
 {
+    auto *work=static_cast<NativeAdrenoLaneWork *>(context);
     auto *memory=static_cast<NativeAdrenoMemory *>(item);
-    return memory->acquireDeviceWrites(0,memory->bytes(),nullptr);
+    return memory->acquireDeviceWrites(0,memory->bytes(),lane<NativeAdrenoCacheLanesMost?&work->lane[lane]:nullptr);
+}
+/* The lanes' records into the phase's: its bytes and its mappings, and each memory as a mapping of its size for the
+ * largest one (a memory the single lane skips is counted here all the same). */
+static void sumLanes(NativeAdrenoCacheWork *work,const NativeAdrenoLaneWork &lanes,NativeAdrenoMemory **items,
+    const uint64_t *iova,const uint32_t *flags,size_t count)
+{
+    if(!work) return;
+    for(unsigned i=0;i<NativeAdrenoCacheLanesMost;++i) {work->bytes+=lanes.lane[i].bytes;work->mappings+=lanes.lane[i].mappings;}
+    for(size_t i=0;i<count;++i)work->noteMapping(work->bytes-items[i]->bytes(),iova[i],flags[i]);
 }
 IOReturn NativeAdrenoVm::publishMapped(uint64_t window_start,uint64_t window_bytes,NativeAdrenoCacheWork *work)
 {
@@ -422,28 +441,38 @@ IOReturn NativeAdrenoVm::publishMapped(uint64_t window_start,uint64_t window_byt
     if(window_bytes && window_start>UINT64_MAX-window_bytes)return kIOReturnBadArgument;
     const size_t total=order_count_[0]+order_count_[1];
     NativeAdrenoMemory *items[kCacheLaneItems];
+    uint64_t iova[kCacheLaneItems];
+    uint32_t flags[kCacheLaneItems];
     size_t count=0,bytes=0;
+    const bool lanes=!work || !work->sample;
     for(size_t i=window_bytes?orderAt(0,window_start):0;i<total;++i) {
         const Mapping &m=mappings_[order_[i]];
         if(window_bytes && (m.upper || m.iova>=window_start+window_bytes))break;
         if(!m.memory || !inWindow(m.iova,m.memory->bytes(),window_start,window_bytes))continue;
         if(coherentMapping(m.writeback) || importedUntouched(m.memory) || m.memory->explicitSync()) {native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+1;continue;}
         const uint64_t prior=work?work->bytes:0;
-        if(!work && count<kCacheLaneItems) {
-            items[count++]=m.memory;
+        const uint32_t flag=m.permissions | (m.memory->imported()?0x100u:0u) | (m.memory->writeCombined()?0x200u:0u);
+        if(lanes && count<kCacheLaneItems) {
+            items[count]=m.memory; iova[count]=m.iova; flags[count]=flag; ++count;
             bytes+=m.memory->bytes();
             continue;
         }
         if(m.memory->publishForDevice(0,m.memory->bytes(),true,distrust_write_combined_,work))return fail(ArmSmmu4KIoError);
-        if(work && work->bytes!=prior)work->noteMapping(prior,m.iova,m.permissions |
-            (m.memory->imported()?0x100u:0u) | (m.memory->writeCombined()?0x200u:0u));
+        if(work && work->bytes!=prior)work->noteMapping(prior,m.iova,flag);
     }
+    if(!count)return kIOReturnSuccess;
+    NativeAdrenoLaneWork lane_work{};
+    lane_work.vm=this; lane_work.include_write_combined=distrust_write_combined_;
     IOReturn status=kIOReturnSuccess;
-    if(count && !NativeAdrenoCacheLanesRun(reinterpret_cast<void **>(items),count,bytes,publishOne,this,status)) {
-        for(size_t i=0;i<count;++i)
-            if(items[i]->publishForDevice(0,items[i]->bytes(),true,distrust_write_combined_,nullptr))return fail(ArmSmmu4KIoError);
+    if(!NativeAdrenoCacheLanesRun(reinterpret_cast<void **>(items),count,bytes,publishOne,&lane_work,status)) {
+        for(size_t i=0;i<count;++i) {
+            const uint64_t prior=work?work->bytes:0;
+            if(items[i]->publishForDevice(0,items[i]->bytes(),true,distrust_write_combined_,work))return fail(ArmSmmu4KIoError);
+            if(work && work->bytes!=prior)work->noteMapping(prior,iova[i],flags[i]);
+        }
         return kIOReturnSuccess;
     }
+    sumLanes(work,lane_work,items,iova,flags,count);
     return status?fail(ArmSmmu4KIoError):kIOReturnSuccess;
 }
 IOReturn NativeAdrenoVm::acquireImported(uint64_t window_start,uint64_t window_bytes,NativeAdrenoCacheWork *work)
@@ -452,29 +481,39 @@ IOReturn NativeAdrenoVm::acquireImported(uint64_t window_start,uint64_t window_b
     if(window_bytes && window_start>UINT64_MAX-window_bytes)return kIOReturnBadArgument;
     const size_t total=order_count_[0]+order_count_[1];
     NativeAdrenoMemory *items[kCacheLaneItems];
+    uint64_t iova[kCacheLaneItems];
+    uint32_t flags[kCacheLaneItems];
     size_t count=0,bytes=0;
+    const bool lanes=!work || !work->sample;
     for(size_t i=window_bytes?orderAt(0,window_start):0;i<total;++i) {
         const Mapping &m=mappings_[order_[i]];
         if(window_bytes && (m.upper || m.iova>=window_start+window_bytes))break;
-        if(!m.memory || !m.memory->imported() || !(m.permissions&ArmSmmu4KWrite) ||
+        if(!m.memory ||
             !inWindow(m.iova,m.memory->bytes(),window_start,window_bytes))continue;
         if(coherentMapping(m.writeback) || importedUntouched(m.memory) || m.memory->explicitAcquire()) {native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+1;continue;}
         const uint64_t prior=work?work->bytes:0;
-        if(!work && count<kCacheLaneItems) {
-            items[count++]=m.memory;
+        const uint32_t flag=m.permissions | (m.memory->imported()?0x100u:0u) | (m.memory->writeCombined()?0x200u:0u);
+        if(lanes && count<kCacheLaneItems) {
+            items[count]=m.memory; iova[count]=m.iova; flags[count]=flag; ++count;
             bytes+=m.memory->bytes();
             continue;
         }
         if(m.memory->acquireDeviceWrites(0,m.memory->bytes(),work))return fail(ArmSmmu4KIoError);
-        if(work && work->bytes!=prior)work->noteMapping(prior,m.iova,m.permissions |
-            (m.memory->imported()?0x100u:0u) | (m.memory->writeCombined()?0x200u:0u));
+        if(work && work->bytes!=prior)work->noteMapping(prior,m.iova,flag);
     }
+    if(!count)return kIOReturnSuccess;
+    NativeAdrenoLaneWork lane_work{};
+    lane_work.vm=this; lane_work.include_write_combined=false;
     IOReturn status=kIOReturnSuccess;
-    if(count && !NativeAdrenoCacheLanesRun(reinterpret_cast<void **>(items),count,bytes,acquireOne,this,status)) {
-        for(size_t i=0;i<count;++i)
-            if(items[i]->acquireDeviceWrites(0,items[i]->bytes(),nullptr))return fail(ArmSmmu4KIoError);
+    if(!NativeAdrenoCacheLanesRun(reinterpret_cast<void **>(items),count,bytes,acquireOne,&lane_work,status)) {
+        for(size_t i=0;i<count;++i) {
+            const uint64_t prior=work?work->bytes:0;
+            if(items[i]->acquireDeviceWrites(0,items[i]->bytes(),work))return fail(ArmSmmu4KIoError);
+            if(work && work->bytes!=prior)work->noteMapping(prior,iova[i],flags[i]);
+        }
         return kIOReturnSuccess;
     }
+    sumLanes(work,lane_work,items,iova,flags,count);
     return status?fail(ArmSmmu4KIoError):kIOReturnSuccess;
 }
 IOReturn NativeAdrenoVm::sampleWord(uint64_t iova,uint32_t *cached,uint32_t *dram) const

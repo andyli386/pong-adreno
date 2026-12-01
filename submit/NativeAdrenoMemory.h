@@ -80,8 +80,8 @@ bool NativeAdrenoParallelCacheWorkerReady();
  * maintains the memories itself. */
 constexpr unsigned NativeAdrenoCacheLanesMost = 4;   /* the lanes at the most: the caller and three thread calls */
 bool NativeAdrenoStartCacheLanes();
-bool NativeAdrenoCacheLanesRun(void **items,size_t count,size_t bytes,int (*maintain)(void *context,void *item),void *context,
-    IOReturn &status);
+bool NativeAdrenoCacheLanesRun(void **items,size_t count,size_t bytes,int (*maintain)(void *context,void *item,unsigned lane),
+    void *context,IOReturn &status);
 /* Every CPU mapping of the spans' pages becomes write-combined (true) or takes the default cacheable attribute again (false). */
 IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *,size_t count,bool write_combined);
 /* int-100 found a write-combined BO's page back at the default (cacheable) attribute with dirty IB lines: XNU's view machinery sets a page's
