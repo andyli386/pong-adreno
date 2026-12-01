@@ -241,6 +241,23 @@ No arbitrary physical-memory API, AGX ABI, sandbox bypass or mailbox is
 included. The first Pong client uses explicit cache maintenance; no
 Sheng WC/coherence qualification or per-IB content probes are inherited.
 
+## Thor v272: the cache of prepared pages
+
+A buffer object that is not contiguous is backed by system pages: at BoAlloc `prepareSystem` makes an
+IOBufferMemoryDescriptor, the kernel's VM wires and zeroes it page by page, and at BoFree the descriptor is unwired.
+On the Xiaomi 12S Ultra (SM8475) that is 8 to 21 ms for 32 to 64 MiB, the render server allocates three such objects
+for every frame, and with the one prepared spare of 64 MiB gone its render thread wires them itself. From v272 the pages
+of a freed BO are made as good as new where they come back (zeroed, caches published, the walk of segments saved) and
+kept in six slots; the next BO of the same size takes them. The rules are in `submit/NativeAdrenoPageCache.h`, a
+header the kernel and the host test of the device repository (`thor/tests/pagecache`) compile alike.
+
+- Switch: `/chosen thor-gpu-bo-cache`, the most the cache keeps in MiB. Without it (or 0) every way is as before.
+- Limits: a block stays only while the kernel's VM has headroom above its own target; the oldest block goes when a
+  newer one needs the slot or the room; a block nobody took for eight seconds returns to the kernel.
+- Lines: `PONG GPU PAGE CACHE V272: ...` at the start and every 64 takes; `page_cache=` in `PONG GPU MEM FREE DETAIL`.
+
+Built and checked on the Mac only (the kernel links, the host test passes in three builds). Not yet run on a phone.
+
 ## Remaining hardware qualification
 
 The connected v96 path compiles/links; only actual phone results establish

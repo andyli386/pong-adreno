@@ -708,3 +708,223 @@ IOReturn NativeAdrenoMemory::maintainImported(size_t offset,size_t bytes,NativeA
 {
     return NativeAdrenoMaintainPhysicalSpans(spans_,span_count_,offset,bytes,op,prepared_cache_?bytes_:0,parallel_cache_);
 }
+
+/* ---- v272 (Thor): the cache of prepared pages ------------------------------------------------------------------------- *
+ * The rules are in submit/NativeAdrenoPageCache.h.  Here a block is a NativeAdrenoSystemPages (a wired IOBufferMemoryDescriptor
+ * and, for 32 MiB and more, its saved walk of physical segments), the lock is an IOSimpleLock of its own and time is
+ * mach_absolute_time in nanoseconds.  A block that comes back is made as good as new where it comes back: on the
+ * worker for the render server's large BOs, on the freeing thread otherwise.  Nothing runs until the board code
+ * starts the cache with a limit (/chosen thor-gpu-bo-cache). */
+#include <IOKit/IOLocks.h>
+#include <kern/thread_call.h>
+extern "C" {extern unsigned int vm_page_free_count,vm_page_free_target;}   /* of osfmk/vm/vm_resident.c: declared, not defined */
+/* The clock the table reads, before the table is included. */
+namespace {
+uint64_t
+pageCacheNanos()
+{
+	uint64_t ns;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns;
+}
+}
+#define NativeAdrenoCachePages NativeAdrenoSystemPages
+#define NativeAdrenoCacheBytes(pages) ((pages).bytes)
+#define NativeAdrenoCacheNow() pageCacheNanos()
+#include "NativeAdrenoPageCache.h"
+
+namespace {
+constexpr size_t kPageCacheMostBytes=64u<<20;      /* the largest BO the render server asks for in a frame */
+constexpr unsigned kPageCacheAgeMs=8000;           /* a block nobody took for this long goes back to the kernel */
+constexpr unsigned kPageCacheSweepMs=2000;         /* how often the sweep looks */
+constexpr unsigned kPageCacheReport=64;            /* a line every so many takes, and at most 24 lines */
+IOSimpleLock *pageCacheLock=nullptr;
+thread_call_t pageCacheSweepCall=nullptr;
+uint64_t pageCacheAge=0;
+unsigned pageCacheOffers=0,pageCacheRefurbished=0,pageCacheFailed=0,pageCacheKept=0,pageCacheGivenBack=0,pageCacheReports=0;
+uint64_t pageCacheRefurbishTicks=0,pageCacheRefurbishMost=0;
+
+/* The kernel's VM has room for a block of this size to stay wired: above its own target by twice the block and 64 MiB. */
+bool
+pageCacheHeadroom(size_t bytes)
+{
+	const unsigned freePages=__atomic_load_n(&vm_page_free_count,__ATOMIC_RELAXED);
+	const unsigned target=__atomic_load_n(&vm_page_free_target,__ATOMIC_RELAXED);
+	const unsigned pages=unsigned(bytes/4096);       /* a page of the kernel's VM is 4 KiB here, as a BO's */
+	return freePages>target && freePages-target>2*pages+16384;
+}
+
+/* Zero through the kernel's mapping of the descriptor.  Plain general registers, two 64-byte stores at a time: the kernel
+ * is compiled without vector registers, and its bzero zeroes a cache line with DC ZVA, which is made for memory the caches
+ * hold, while these pages are write-combined (the barrier completes what was written).  The VM zeroes pages when it wires
+ * them; a freed BO's pages are zeroed here, so that the next BO finds what a new one finds (what the clients of the closed
+ * bridge may read is not known). */
+void
+pageCacheZero(void *address,size_t bytes)
+{
+	uint8_t *at=static_cast<uint8_t *>(address);
+	for(size_t done=0;done<bytes;done+=4096,at+=4096) {
+		volatile uint64_t *line=reinterpret_cast<volatile uint64_t *>(at);
+		for(size_t i=0;i<4096/16;++i) {
+			line[2*i]=0;
+			line[2*i+1]=0;
+		}
+	}
+	__asm__ volatile("dsb sy":::"memory");
+}
+
+/* A block that comes back: zeroed, its caches published as prepareSystem publishes those of new pages, its write-combined
+ * attribute asserted again, and its walk of segments saved again for a large one (the same walk the BO adopts then). */
+IOReturn
+pageCacheRefurbish(NativeAdrenoSystemPages &pages)
+{
+	const size_t bytes=pages.bytes;
+	IOBufferMemoryDescriptor *descriptor=pages.descriptor;
+	void *address=descriptor->getBytesNoCopy();      /* the kernel's mapping of the descriptor (as allocate() takes it) */
+	if(!address || descriptor->getLength()!=bytes)return kIOReturnUnsupported;
+	pageCacheZero(address,bytes);
+	const size_t capacity=bytes/4096;
+	auto *saved=bytes>=32u<<20?IONewData(NativeAdrenoPhysicalSpan,capacity):nullptr;
+	size_t savedCount=0;IOReturn status=kIOReturnSuccess;
+	NativeAdrenoPhysicalSpan spans[64];
+	for(size_t offset=0;offset<bytes && !status;) {
+		const size_t batchStart=offset;size_t count=0;
+		while(offset<bytes && count<sizeof spans/sizeof spans[0]) {
+			IOByteCount length=0;
+			const addr64_t physical=descriptor->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
+			if(!physical || (physical&4095) || length<4096) {status=kIOReturnUnsupported;break;}
+			if(length>bytes-offset)length=bytes-offset;
+			length&=~IOByteCount(4095);
+			spans[count++]={offset-batchStart,physical,size_t(length)};
+			if(saved)appendSystemSpan(saved,savedCount,offset,physical,size_t(length));
+			offset+=size_t(length);
+		}
+		if(status)break;
+		status=NativeAdrenoMaintainPhysicalSpans(spans,count,0,offset-batchStart,NativeAdrenoCleanInvalidate);
+		if(status)break;
+		uint32_t reset=0;
+		status=NativeAdrenoReassertWriteCombined(spans,count,&reset);
+	}
+	if(status) {
+		if(saved)IODeleteData(saved,NativeAdrenoPhysicalSpan,capacity);
+		return status;
+	}
+	pages.spans=saved;pages.span_count=savedCount;pages.span_capacity=saved?capacity:0;
+	return kIOReturnSuccess;
+}
+
+void
+pageCacheArm()
+{
+	uint64_t deadline=0;
+	clock_interval_to_deadline(kPageCacheSweepMs,kMillisecondScale,&deadline);
+	thread_call_enter_delayed(pageCacheSweepCall,deadline);
+}
+
+/* Every so often: the blocks nobody took for the age go back to the kernel; while any stays, the sweep comes again. */
+void
+pageCacheSweep(thread_call_param_t,thread_call_param_t)
+{
+	NativeAdrenoSystemPages gone[NativeAdrenoCacheSlots];unsigned count=0;bool again=false;
+	IOSimpleLockLock(pageCacheLock);
+	count=NativeAdrenoPageCache::sweep(gone);
+	again=NativeAdrenoPageCache::heldBytes()!=0;
+	IOSimpleLockUnlock(pageCacheLock);
+	for(unsigned i=0;i<count;++i)NativeAdrenoMemory::discardSystem(&gone[i]);
+	if(again)pageCacheArm();
+}
+} /* namespace */
+
+bool
+NativeAdrenoMemory::cacheOn()
+{
+	return pageCacheLock && NativeAdrenoPageCache::on();
+}
+
+IOReturn
+NativeAdrenoMemory::startPageCache(size_t max_bytes)
+{
+	if(pageCacheLock)return kIOReturnNotReady;
+	if(!max_bytes)return kIOReturnBadArgument;
+	IOSimpleLock *lock=IOSimpleLockAlloc();
+	if(!lock)return kIOReturnNoMemory;
+	thread_call_t call=thread_call_allocate_with_options(pageCacheSweep,nullptr,THREAD_CALL_PRIORITY_LOW,THREAD_CALL_OPTIONS_ONCE);
+	if(!call) {IOSimpleLockFree(lock);return kIOReturnNoResources;}
+	pageCacheLock=lock;pageCacheSweepCall=call;
+	AbsoluteTime age=0;
+	clock_interval_to_absolutetime_interval(kPageCacheAgeMs,kMillisecondScale,&age);
+	absolutetime_to_nanoseconds(age,&pageCacheAge);
+	IOSimpleLockLock(pageCacheLock);
+	NativeAdrenoPageCache::start(max_bytes,pageCacheAge);
+	IOSimpleLockUnlock(pageCacheLock);
+	IOLog("PONG GPU PAGE CACHE V272: limit=%zu MiB slots=%u most=%zu MiB age_ms=%u sweep_ms=%u\n",
+	    max_bytes>>20,unsigned(NativeAdrenoCacheSlots),kPageCacheMostBytes>>20,kPageCacheAgeMs,kPageCacheSweepMs);
+	return kIOReturnSuccess;
+}
+
+bool
+NativeAdrenoMemory::takeCached(size_t bytes,NativeAdrenoSystemPages *out)
+{
+	if(!pageCacheLock || !out || !NativeAdrenoPageCache::on())return false;
+	bool had=false;NativeAdrenoPageCache::Counts seen;size_t held=0;
+	IOSimpleLockLock(pageCacheLock);
+	had=NativeAdrenoPageCache::take(bytes,*out);
+	seen=NativeAdrenoPageCache::counts;held=NativeAdrenoPageCache::heldBytes();
+	IOSimpleLockUnlock(pageCacheLock);
+	if(had && out->descriptor->getLength()!=out->bytes) {
+		/* cannot be: the block is as it was kept.  It is given back, not handed out. */
+		discardSystem(out);
+		had=false;
+	}
+	if(seen.takes && seen.takes%kPageCacheReport==0 && __atomic_load_n(&pageCacheReports,__ATOMIC_RELAXED)<24) {
+		__atomic_add_fetch(&pageCacheReports,1U,__ATOMIC_RELAXED);
+		uint64_t total=0,most=0;absolutetime_to_nanoseconds(pageCacheRefurbishTicks,&total);
+		absolutetime_to_nanoseconds(pageCacheRefurbishMost,&most);
+		IOLog("PONG GPU PAGE CACHE V272: takes=%u hits=%u keeps=%u no_room=%u no_headroom=%u replaced=%u aged=%u swept=%u "
+		    "held=%zu MiB; offers=%u refurbished=%u failed=%u kept=%u given_back=%u; making good: mean %llu us, at most %llu us\n",
+		    seen.takes,seen.hits,seen.keeps,seen.no_room,seen.no_headroom,seen.replaced,seen.aged,seen.swept,held>>20,
+		    __atomic_load_n(&pageCacheOffers,__ATOMIC_RELAXED),__atomic_load_n(&pageCacheRefurbished,__ATOMIC_RELAXED),
+		    __atomic_load_n(&pageCacheFailed,__ATOMIC_RELAXED),__atomic_load_n(&pageCacheKept,__ATOMIC_RELAXED),
+		    __atomic_load_n(&pageCacheGivenBack,__ATOMIC_RELAXED),
+		    (unsigned long long)(pageCacheRefurbished?total/pageCacheRefurbished/1000:0),(unsigned long long)(most/1000));
+	}
+	return had;
+}
+
+unsigned
+NativeAdrenoMemory::offerCached(NativeAdrenoSystemPages *pages)
+{
+	if(!pageCacheLock || !pages || !pages->descriptor || pages->spans || !NativeAdrenoPageCache::on() ||
+	   !pages->bytes || pages->bytes>kPageCacheMostBytes)return 0;
+	const size_t bytes=pages->bytes;
+	if(bytes>NativeAdrenoPageCache::limit)return 0;
+	NativeAdrenoSystemPages block=*pages;
+	*pages=NativeAdrenoSystemPages{};
+	__atomic_add_fetch(&pageCacheOffers,1U,__ATOMIC_RELAXED);
+	const uint64_t began=mach_absolute_time();
+	const IOReturn status=pageCacheRefurbish(block);
+	const uint64_t took=mach_absolute_time()-began;
+	__atomic_add_fetch(&pageCacheRefurbishTicks,took,__ATOMIC_RELAXED);
+	uint64_t most=__atomic_load_n(&pageCacheRefurbishMost,__ATOMIC_RELAXED);
+	while(took>most && !__atomic_compare_exchange_n(&pageCacheRefurbishMost,&most,took,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
+	if(!status)__atomic_add_fetch(&pageCacheRefurbished,1U,__ATOMIC_RELAXED);
+	else __atomic_add_fetch(&pageCacheFailed,1U,__ATOMIC_RELAXED);
+	NativeAdrenoSystemPages gone[NativeAdrenoCacheSlots];unsigned gone_count=0;
+	int slot=-1;
+	if(!status) {
+		IOSimpleLockLock(pageCacheLock);
+		slot=NativeAdrenoPageCache::keep(bytes,pageCacheHeadroom(bytes),gone,gone_count);
+		if(slot>=0) {
+			NativeAdrenoPageCache::slots[slot]=block;
+			NativeAdrenoPageCache::filled(slot);
+		}
+		IOSimpleLockUnlock(pageCacheLock);
+	}
+	for(unsigned i=0;i<gone_count;++i)discardSystem(&gone[i]);
+	if(slot>=0) {
+		__atomic_add_fetch(&pageCacheKept,1U,__ATOMIC_RELAXED);
+		pageCacheArm();
+		return 1;
+	}
+	discardSystem(&block);
+	__atomic_add_fetch(&pageCacheGivenBack,1U,__ATOMIC_RELAXED);
+	return 2;
+}

@@ -131,6 +131,16 @@ public:
     // The optional callback is used only when making an unpublished idle spare.
     static IOReturn prepareSystem(size_t bytes,NativeAdrenoSystemPages *,bool (*mayContinue)());
     static void discardSystem(NativeAdrenoSystemPages *);
+    // v272 (Thor): the cache of prepared pages (submit/NativeAdrenoPageCache.h has the rules).  A buffer object that
+    // is freed gives its wired pages here instead of unwiring them; the next allocation of the same size takes them.
+    // Started once by the board code with the most it may hold; until then every way is as it was.
+    static bool cacheOn();
+    static IOReturn startPageCache(size_t max_bytes);
+    // A kept block of this size, when the cache holds one (its walk of physical segments comes with it).
+    static bool takeCached(size_t bytes,NativeAdrenoSystemPages *out);
+    // The pages of a freed BO, which no client, no view and no GPU job holds any more.  Returns 0 when the cache took
+    // none (the caller gives them back as before), 1 when they are kept, 2 when they were taken and given back.
+    static unsigned offerCached(NativeAdrenoSystemPages *pages);
     IOReturn allocateSystem(size_t bytes,unsigned output_bits,size_t budget,NativeAdrenoSystemPages *prepared=nullptr);
     // Only after real fence retirement, user unmapping and SMMU unmap.
     // Move VM unwiring/freeing outside the shared device gate.

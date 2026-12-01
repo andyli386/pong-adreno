@@ -763,6 +763,7 @@ struct BoTiming {
     BoVmPhases phases{};
     bool largeMap=false,largeFree=false,phaseValid=false;
     bool unmapped_system=false,deferred_unwire=false;
+    unsigned page_cache=0;      /* v272: a free whose pages the cache of prepared pages took (1: kept, 2: given back after it) */
     size_t spans=0;
 
     explicit BoTiming(uint32_t method)
@@ -844,9 +845,9 @@ struct BoTiming {
                     suffix=phaseText;
                 } else suffix=" vm_unmap_unavailable=1";
             }
-            IOLog("PONG GPU MEM FREE DETAIL: pid=%d bytes=%llu drain_us=%llu passes=%u unwire_us=%llu unmapped_system=%u deferred=%u bofree_v177_rechecks=%u%s\n",
+            IOLog("PONG GPU MEM FREE DETAIL: pid=%d bytes=%llu drain_us=%llu passes=%u unwire_us=%llu unmapped_system=%u deferred=%u bofree_v177_rechecks=%u page_cache=%u%s\n",
                 proc_selfpid(),(unsigned long long)bytes,(unsigned long long)drain,drain_passes,
-                (unsigned long long)unwire,unmapped_system?1u:0u,deferred_unwire?1u:0u,drain_wake_rechecks,suffix);
+                (unsigned long long)unwire,unmapped_system?1u:0u,deferred_unwire?1u:0u,drain_wake_rechecks,page_cache,suffix);
         }
     }
 };
@@ -859,7 +860,9 @@ static void unwireSystemOnWorker(thread_call_param_t,thread_call_param_t descrip
     const size_t bytes=buffer->getLength();
     NativeAdrenoSystemPages pages{buffer,bytes};
     const uint64_t began=gBoTiming?BoTiming::now():0;
-    NativeAdrenoMemory::discardSystem(&pages);
+    /* v272 (Thor): the cache of prepared pages takes them when it has room (it makes them good and keeps or gives
+     * them back); otherwise they go back to the kernel here, as they did. */
+    if(!NativeAdrenoMemory::offerCached(&pages))NativeAdrenoMemory::discardSystem(&pages);
     if(gBoTiming) {
         static unsigned reported;
         const uint64_t elapsed=BoTiming::now()-began;
@@ -1103,14 +1106,22 @@ static RenderSpareClaim takeRenderSpare(NativeAdrenoSystemPages &pages,bool back
     return RenderSpareClaim::Taken;
 }
 
+/* v272 (Thor): pages for a BO.  A block that a freed BO left in the cache of prepared pages goes before new pages
+ * are wired; without the cache this is prepareSystem as it was. */
+static IOReturn freshPages(size_t bytes,NativeAdrenoSystemPages &pages)
+{
+    if(NativeAdrenoMemory::takeCached(bytes,&pages))return kIOReturnSuccess;
+    return NativeAdrenoMemory::prepareSystem(bytes,&pages);
+}
+
 static IOReturn prepareRenderPages(size_t bytes,const char *client,NativeAdrenoSystemPages &pages)
 {
     if(!g.prewarm_call || bytes!=kRenderSpareBytes || strcmp(client,"backboardd"))
-        return NativeAdrenoMemory::prepareSystem(bytes,&pages);
+        return freshPages(bytes,pages);
 
     const auto claim=takeRenderSpare(pages,g.demand_spare && renderRoomWorker());
     if(claim==RenderSpareClaim::Taken)return kIOReturnSuccess;
-    const IOReturn status=NativeAdrenoMemory::prepareSystem(bytes,&pages);
+    const IOReturn status=freshPages(bytes,pages);
     // If wiring failed, a still-available prepared backing serves the room
     // worker too. Failed preparation leaves pages empty.
     if(status && claim==RenderSpareClaim::Held &&
@@ -1444,7 +1455,9 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         timing.deferred_unwire=deferLargeRenderServerUnwire(freed,connection->name_);
         if(!timing.deferred_unwire) {
             const uint64_t unwireStart=timing.operation && freed.descriptor?BoTiming::now():0;
-            NativeAdrenoMemory::discardSystem(&freed);
+            /* v272 (Thor): the cache of prepared pages takes them when it has room */
+            if(freed.descriptor)timing.page_cache=NativeAdrenoMemory::offerCached(&freed);
+            if(!timing.page_cache)NativeAdrenoMemory::discardSystem(&freed);
             if(unwireStart)timing.unwire=BoTiming::now()-unwireStart;
         }
         timing.report(status);
@@ -2043,6 +2056,22 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
         const bool lanesReady=chosen_lanes==NativeAdrenoCacheLanesMost && NativeAdrenoStartCacheLanes();
         IOLog("PONG GPU CACHE LANES V267: mode=%s requested=%u\n",
             lanesReady?"lanes":"single",chosen_lanes);
+        // v272 (Thor): /chosen thor-gpu-bo-cache = the most the cache of prepared pages may hold, in MiB.  Until v271 a
+        // freed BO's pages were unwired and the next BO's wired afresh: 32 to 64 MiB of system pages at 8 to 21 ms each,
+        // three for every frame of the render server (the load lines of the logs: kernel_task 150 ms in a second of
+        // ten frames), and its render thread wired them itself when the one spare was not there.  0 or nothing: no
+        // cache, and every way is as it was.
+        uint32_t chosen_bo_cache=0;
+        chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);
+        data=chosen?OSDynamicCast(OSData,chosen->getProperty("thor-gpu-bo-cache")):nullptr;
+        if(data&&data->getLength()==sizeof chosen_bo_cache)
+            memcpy(&chosen_bo_cache,data->getBytesNoCopy(),sizeof chosen_bo_cache);
+        if(chosen)chosen->release();
+        if(chosen_bo_cache) {
+            if(chosen_bo_cache>2048)chosen_bo_cache=2048;
+            IOLog("PONG GPU PAGE CACHE V272: /chosen thor-gpu-bo-cache=%u status=0x%x\n",chosen_bo_cache,
+                unsigned(NativeAdrenoMemory::startPageCache(size_t(chosen_bo_cache)<<20)));
+        }
     }
     if(prewarm && thor) {
         g.demand_spare=prewarm==2;
