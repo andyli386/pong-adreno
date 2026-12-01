@@ -26,6 +26,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/proc_info.h>
 #include "NativeAdrenoUserClient.h"
+#include "NativeAdrenoClientWindow.h"
 #include "../PongAdrenoScanout.h"
 #include "NativeGpuTrace.inc"
 extern "C" unsigned kauth_cred_getuid(void *);
@@ -268,32 +269,26 @@ struct Published {
     uint32_t input_bits=0,output_bits=0;
     uint32_t opened=0,closed=0;
 } g;
-static NativeAdrenoClientWindow clientWindow(unsigned slot,const char *name)
+/* v273 (Thor): the rule that hands a client its window is in NativeAdrenoClientWindow.h, which the host test of
+ * the device repository (thor/tests/clientwindows) compiles too.  Until v272 the other clients' aperture began at
+ * 0x90000000 and a process whose name says Poster asked for 384 MiB first: on v269, in the picker, five leases filled
+ * it and AegirPoster's mount failed seven times with NoSpace.  Now a poster asks for a quarter of what is free and
+ * the search goes down by 64 MiB until a hole fits, in the upper part of the aperture first and in SpringBoard's part
+ * (0x70000000-0x90000000, used by no client until now) only when nothing fits above.  Both run under g.lock. */
+static_assert(NativeAdrenoMaxClients==NativeAdrenoClientWindows::most,"the rule counts the client slots of this driver");
+static NativeAdrenoClientWindows::Table clientTable()
 {
-    if(slot==0)return {0x20000000ull,0x50000000ull};
-    if(slot==1)return {0x70000000ull,0x20000000ull};
-    bool poster=false;
-    for(unsigned at=0;at<20 && name[at];++at)
-        if(!strncmp(name+at,"Poster",6) || !strncmp(name+at,"Wallpaper",9)) {poster=true;break;}
-    // MercuryPoster hit real device-VA OOM with128MiB while importing its
-    // FP16 targets. Prefer384MiB for posters,256MiB for input/preferences,
-    //128MiB otherwise. Search actual holes; never relocate a live mapping.
-    uint64_t preferred=poster?0x18000000ull:
-        (!strcmp(name,"InputUI") || !strcmp(name,"Preferences"))?0x10000000ull:0x08000000ull;
-    for(uint64_t amount=preferred;amount>=0x04000000ull;amount-=0x04000000ull) {
-        uint64_t start=0x90000000ull;
-        for(unsigned pass=0;pass<=NativeAdrenoMaxClients && start+amount<=0x100000000ull;++pass) {
-            uint64_t next=start;
-            for(unsigned i=2;i<NativeAdrenoMaxClients;++i)if(g.slots[i]) {
-                const auto &window=g.windows[i];
-                if(start<window.start+window.bytes && window.start<start+amount && next<window.start+window.bytes)
-                    next=window.start+window.bytes;
-            }
-            if(next==start)return {start,amount};
-            start=next;
-        }
+    NativeAdrenoClientWindows::Table table{};
+    for(unsigned i=0;i<NativeAdrenoMaxClients;++i) {
+        table.live[i]=g.slots[i];
+        table.window[i]={g.windows[i].start,g.windows[i].bytes};
     }
-    return {};
+    return table;
+}
+static NativeAdrenoClientWindow clientWindow(const NativeAdrenoClientWindows::Table &table,unsigned slot,const char *name)
+{
+    const auto window=NativeAdrenoClientWindows::of(table,slot,name);
+    return {window.start,window.bytes};
 }
 }
 
@@ -417,15 +412,20 @@ IOReturn AGXDeviceUserClient::mount(bool kernel)
         for(unsigned i=2;slot==NativeAdrenoMaxClients && i<NativeAdrenoMaxClients;++i)if(!g.slots[i])slot=i;
     }
     const IOReturn opened=slot<NativeAdrenoMaxClients?core->open(NativeAdrenoAbiVersion,g.vm,g.submit,g.ring,g.input_bits,g.output_bits):kIOReturnNoSpace;
+    const NativeAdrenoClientWindows::Table table=clientTable();   /* v273: under the lock, for the window and for a line if none is had */
     IOReturn result=opened;
+    bool boardHeld=false;
     if(opened!=kIOReturnSuccess) {native_adreno_mount_fail[0]=slot<NativeAdrenoMaxClients?2:1;native_adreno_mount_fail[1]=uint32_t(opened);native_adreno_mount_fail[2]=slot;native_adreno_mount_fail[3]=native_adreno_mount_fail[3]+1;}
     if(opened==kIOReturnSuccess) {
         if(g.timer)core->attachTimer(g.timer);
         if(g.info)core->attachDeviceInfo(g.info);
         if(const auto *status=pong_adreno_native_status())core->attachStatus(status);
         /* Queue ranges: the kernel client keeps range 0 alone (no user slot is live while the board's self-test runs); users get their slot's. */
-        const NativeAdrenoClientWindow window=kernel?NativeAdrenoClientWindow{}:clientWindow(slot,name_);
-        const IOReturn scoped=kernel?core->setScope(0,0,0):window.bytes?
+        const NativeAdrenoClientWindow window=kernel?NativeAdrenoClientWindow{}:clientWindow(table,slot,name_);
+        /* v273: SpringBoard's window is the first part of the other clients' aperture: while one of them holds it,
+         * SpringBoard is refused rather than overlapped */
+        boardHeld=slot==1 && !NativeAdrenoClientWindows::boardRoom(table);
+        const IOReturn scoped=kernel?core->setScope(0,0,0):window.bytes && !boardHeld?
             core->setScope(slot*NativeAdrenoAbiMaxQueues,window.start,window.bytes):kIOReturnNoSpace;
         result=scoped;
         if(scoped==kIOReturnSuccess) {
@@ -438,6 +438,7 @@ IOReturn AGXDeviceUserClient::mount(bool kernel)
             if(NativeAdrenoClientRecord *record=clientRecord(name_))record->slot=slot;
         } else {
             native_adreno_mount_fail[0]=3;native_adreno_mount_fail[1]=uint32_t(scoped);native_adreno_mount_fail[2]=slot;native_adreno_mount_fail[3]=native_adreno_mount_fail[3]+1;
+            if(boardHeld)IOLog("Pong Adreno: SpringBoard's window is held by another client: its mount is refused, not overlapped\n");
             core->releaseAll(&g.clock,0);
         }
     }
@@ -460,7 +461,21 @@ IOReturn AGXDeviceUserClient::mount(bool kernel)
     }
     IOLockUnlock(g.lock);
     if(core)delete core;
-    if(result)IOLog("Pong Adreno: client %s mount failed slot=%u opened=0x%x result=0x%x\n",name_,slot,opened,result);
+    if(result) {
+        /* v273: the two ways a mount has nowhere to go are said apart (not for the kernel client, which has no slot of
+         * its own to take: its line stays as it was; SpringBoard's refusal while another client holds its window has its
+         * line already) */
+        if(boardHeld) {
+            /* SpringBoard's line is out already (under the lock) */
+        } else if(!kernel && slot==NativeAdrenoMaxClients)
+            IOLog("Pong Adreno: client %s mount failed: every client slot is taken (%u)\n",name_,unsigned(NativeAdrenoMaxClients));
+        else if(!kernel && result==kIOReturnNoSpace && opened==kIOReturnSuccess)
+            IOLog("Pong Adreno: client %s mount failed: no address window of 64 MiB or more is free (%u MiB are held of the %u MiB "
+                  "aperture); slot=%u\n",name_,unsigned((NativeAdrenoClientWindows::apertureEnd-NativeAdrenoClientWindows::apertureStart-
+                  NativeAdrenoClientWindows::freeRoom(table))>>20),unsigned((NativeAdrenoClientWindows::apertureEnd-
+                  NativeAdrenoClientWindows::apertureStart)>>20),slot);
+        else IOLog("Pong Adreno: client %s mount failed slot=%u opened=0x%x result=0x%x\n",name_,slot,opened,result);
+    }
     return result;
 }
 /* Removes the cached view(s) of token (0 = all) and tears down every user mapping of them, so the BO's pages are never freed while a user

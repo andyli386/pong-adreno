@@ -717,7 +717,13 @@ IOReturn NativeAdrenoMemory::maintainImported(size_t offset,size_t bytes,NativeA
  * starts the cache with a limit (/chosen thor-gpu-bo-cache). */
 #include <IOKit/IOLocks.h>
 #include <kern/thread_call.h>
-extern "C" {extern unsigned int vm_page_free_count,vm_page_free_target;}   /* of osfmk/vm/vm_resident.c: declared, not defined */
+#include <vm/vm_map.h>
+#include <mach/vm_param.h>
+extern "C" {
+extern unsigned int vm_page_free_count,vm_page_free_target;
+extern vm_map_address_t phystokv_range(uint64_t pa,vm_size_t *max_len);
+extern boolean_t pmap_valid_page(ppnum_t pn);
+}   /* of osfmk/vm/vm_resident.c: declared, not defined */
 /* The clock the table reads, before the table is included. */
 namespace {
 uint64_t
@@ -739,7 +745,7 @@ constexpr unsigned kPageCacheReport=64;            /* a line every so many takes
 IOSimpleLock *pageCacheLock=nullptr;
 thread_call_t pageCacheSweepCall=nullptr;
 uint64_t pageCacheAge=0;
-unsigned pageCacheOffers=0,pageCacheRefurbished=0,pageCacheFailed=0,pageCacheKept=0,pageCacheGivenBack=0,pageCacheReports=0;
+unsigned pageCacheOffers=0,pageCacheRefurbished=0,pageCacheFailed=0,pageCacheKept=0,pageCacheGivenBack=0,pageCacheReports=0,pageCachePressure=0;
 uint64_t pageCacheRefurbishTicks=0,pageCacheRefurbishMost=0;
 
 /* The kernel's VM has room for a block of this size to stay wired: above its own target by twice the block and 64 MiB. */
@@ -752,35 +758,42 @@ pageCacheHeadroom(size_t bytes)
 	return freePages>target && freePages-target>2*pages+16384;
 }
 
-/* Zero through the kernel's mapping of the descriptor.  Plain general registers, two 64-byte stores at a time: the kernel
- * is compiled without vector registers, and its bzero zeroes a cache line with DC ZVA, which is made for memory the caches
- * hold, while these pages are write-combined (the barrier completes what was written).  The VM zeroes pages when it wires
- * them; a freed BO's pages are zeroed here, so that the next BO finds what a new one finds (what the clients of the closed
- * bridge may read is not known). */
-void
-pageCacheZero(void *address,size_t bytes)
+/* Every page of a span is RAM the kernel manages: phystokv panics on any other. */
+bool
+pageCacheManaged(uint64_t physical,size_t bytes)
 {
-	uint8_t *at=static_cast<uint8_t *>(address);
-	for(size_t done=0;done<bytes;done+=4096,at+=4096) {
-		volatile uint64_t *line=reinterpret_cast<volatile uint64_t *>(at);
-		for(size_t i=0;i<4096/16;++i) {
-			line[2*i]=0;
-			line[2*i+1]=0;
-		}
-	}
-	__asm__ volatile("dsb sy":::"memory");
+	for(size_t at=0;at<bytes;at+=4096)
+		if(!pmap_valid_page((ppnum_t)((physical+at)>>12)))return false;
+	return true;
 }
 
-/* A block that comes back: zeroed, its caches published as prepareSystem publishes those of new pages, its write-combined
- * attribute asserted again, and its walk of segments saved again for a large one (the same walk the BO adopts then). */
+/* One page of 4096 bytes through the kernel's direct map of it (the physical aperture, cacheable): 256 pairs of 64-bit
+ * stores.  Plain stores, and not the kernel's bzero: that zeroes a cache line with DC ZVA, and what a line DC ZVA
+ * leaves behind when the caches are cleaned is not what this relies on.  These stores leave dirty lines, and the
+ * flush that follows publishes them, as prepareSystem publishes the lines the VM leaves when it zeroes new pages
+ * through the same aperture. */
+void
+pageCacheZeroPage(uint8_t *address)
+{
+	__asm__ volatile(
+	    "mov x9, #256\n"
+	    "1: stp xzr, xzr, [%0], #16\n"
+	    "   subs x9, x9, #1\n"
+	    "   b.ne 1b"
+	    : "+r"(address) : : "x9", "cc", "memory");
+}
+
+/* A block that comes back: every page zeroed through the kernel's direct map of it, the caches published as
+ * prepareSystem publishes those of new pages, the write-combined attribute asserted again, and the walk of segments
+ * saved again for a large one (the same walk the BO adopts then).  The descriptor of a system BO has no kernel
+ * address of its own (getBytesNoCopy is null: it is a pageable object made for no task), so the pages are found by
+ * getPhysicalSegment and each is mapped through the direct map, as the cache maintenance maps them. */
 IOReturn
 pageCacheRefurbish(NativeAdrenoSystemPages &pages)
 {
 	const size_t bytes=pages.bytes;
 	IOBufferMemoryDescriptor *descriptor=pages.descriptor;
-	void *address=descriptor->getBytesNoCopy();      /* the kernel's mapping of the descriptor (as allocate() takes it) */
-	if(!address || descriptor->getLength()!=bytes)return kIOReturnUnsupported;
-	pageCacheZero(address,bytes);
+	if(descriptor->getLength()!=bytes)return kIOReturnUnsupported;
 	const size_t capacity=bytes/4096;
 	auto *saved=bytes>=32u<<20?IONewData(NativeAdrenoPhysicalSpan,capacity):nullptr;
 	size_t savedCount=0;IOReturn status=kIOReturnSuccess;
@@ -794,8 +807,18 @@ pageCacheRefurbish(NativeAdrenoSystemPages &pages)
 			if(length>bytes-offset)length=bytes-offset;
 			length&=~IOByteCount(4095);
 			spans[count++]={offset-batchStart,physical,size_t(length)};
-			if(saved)appendSystemSpan(saved,savedCount,offset,physical,size_t(length));
 			offset+=size_t(length);
+		}
+		if(status)break;
+		for(size_t i=0;i<count && !status;++i) {
+			NativeAdrenoPhysicalSpan &span=spans[i];
+			vm_size_t run=span.bytes;
+			uintptr_t alias=0;
+			if(pageCacheManaged(span.physical,span.bytes))alias=phystokv_range(span.physical,&run);
+			if(!alias || (alias&4095) || run!=span.bytes || span.bytes>UINTPTR_MAX-alias) {status=kIOReturnUnsupported;break;}
+			span.aperture=alias;
+			for(size_t at=0;at<span.bytes;at+=4096)pageCacheZeroPage(reinterpret_cast<uint8_t *>(alias+at));
+			if(saved)appendSystemSpan(saved,savedCount,batchStart+span.offset,span.physical,span.bytes);
 		}
 		if(status)break;
 		status=NativeAdrenoMaintainPhysicalSpans(spans,count,0,offset-batchStart,NativeAdrenoCleanInvalidate);
@@ -826,6 +849,16 @@ pageCacheSweep(thread_call_param_t,thread_call_param_t)
 	NativeAdrenoSystemPages gone[NativeAdrenoCacheSlots];unsigned count=0;bool again=false;
 	IOSimpleLockLock(pageCacheLock);
 	count=NativeAdrenoPageCache::sweep(gone);
+	/* v273: while the kernel's VM has little above its own target (less than 64 MiB of free pages), every block goes back
+	 * at once: none waits for its age when memory is short (what an independent review of v272 noted) */
+	if(!pageCacheHeadroom(0)) {
+		for(int slot=0;slot<int(NativeAdrenoCacheSlots);++slot) {
+			if(NativeAdrenoCacheBytes(NativeAdrenoPageCache::slots[slot])) {
+				NativeAdrenoPageCache::release(slot,gone,count);
+				++pageCachePressure;
+			}
+		}
+	}
 	again=NativeAdrenoPageCache::heldBytes()!=0;
 	IOSimpleLockUnlock(pageCacheLock);
 	for(unsigned i=0;i<count;++i)NativeAdrenoMemory::discardSystem(&gone[i]);
@@ -879,11 +912,11 @@ NativeAdrenoMemory::takeCached(size_t bytes,NativeAdrenoSystemPages *out)
 		uint64_t total=0,most=0;absolutetime_to_nanoseconds(pageCacheRefurbishTicks,&total);
 		absolutetime_to_nanoseconds(pageCacheRefurbishMost,&most);
 		IOLog("PONG GPU PAGE CACHE V272: takes=%u hits=%u keeps=%u no_room=%u no_headroom=%u replaced=%u aged=%u swept=%u "
-		    "held=%zu MiB; offers=%u refurbished=%u failed=%u kept=%u given_back=%u; making good: mean %llu us, at most %llu us\n",
+		    "held=%zu MiB; offers=%u refurbished=%u failed=%u kept=%u given_back=%u pressure=%u; making good: mean %llu us, at most %llu us\n",
 		    seen.takes,seen.hits,seen.keeps,seen.no_room,seen.no_headroom,seen.replaced,seen.aged,seen.swept,held>>20,
 		    __atomic_load_n(&pageCacheOffers,__ATOMIC_RELAXED),__atomic_load_n(&pageCacheRefurbished,__ATOMIC_RELAXED),
 		    __atomic_load_n(&pageCacheFailed,__ATOMIC_RELAXED),__atomic_load_n(&pageCacheKept,__ATOMIC_RELAXED),
-		    __atomic_load_n(&pageCacheGivenBack,__ATOMIC_RELAXED),
+		    __atomic_load_n(&pageCacheGivenBack,__ATOMIC_RELAXED),__atomic_load_n(&pageCachePressure,__ATOMIC_RELAXED),
 		    (unsigned long long)(pageCacheRefurbished?total/pageCacheRefurbished/1000:0),(unsigned long long)(most/1000));
 	}
 	return had;

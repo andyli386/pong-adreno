@@ -258,6 +258,30 @@ header the kernel and the host test of the device repository (`thor/tests/pageca
 
 Built and checked on the Mac only (the kernel links, the host test passes in three builds). Not yet run on a phone.
 
+## Thor v273: the window of a client and two faults of v272
+
+- **The window of a client** (`submit/NativeAdrenoClientWindow.h`): a process maps its BOs and its imported surfaces
+  into its own window of the GPU's address space, and the bridge keeps addresses below 4 GiB. On v269, in the
+  wallpaper picker, five leases filled the aperture that the other clients share and the next mounts failed with
+  NoSpace (AegirPoster seven times): a process without a device aborts as soon as it asks it for anything. From v273
+  a process whose name says Poster or Wallpaper asks for a quarter of what is free (never more than 384 MiB, never
+  less than 64 MiB, in whole steps), and the search goes down by 64 MiB until a hole fits. The hole is looked for in
+  the upper part of the aperture first (0x90000000 to the end of the 4 GiB space: where every client but the render
+  server was put until v272), and SpringBoard's window (0x70000000-0x90000000, used by no client until now) is a
+  reserve, taken only when nothing fits above; while another client holds it, SpringBoard's mount is refused, never
+  overlapped (SpringBoard is not in the Metal client list and never mounted on v269; if it is ever added while a
+  client holds the reserve, its mount stays refused until that client goes). On an empty aperture fourteen windows are given (384, 384, 384, 256, 192, 128, 128, then 64 MiB each):
+  one for every client slot there is. The rule is a header that the kernel and the host test of the device repository
+  (`thor/tests/clientwindows`) compile alike. Lines: `NativeAdreno: <process> VA lease=<n>MiB start=0x<address> slot=<n>`,
+  and at a failure `Pong Adreno: client <process> mount failed: no address window of 64 MiB or more is free (...)` or
+  `... every client slot is taken (16)`.
+- **The cache of prepared pages** (v272) zeroed a block through an address its descriptor does not have (a system BO's
+  descriptor is a pageable object with no kernel address), so it never kept anything: from v273 the pages are found with
+  `getPhysicalSegment` and zeroed through the kernel's direct map of each (`phystokv_range`), then published as new
+  pages are. A sweep also gives every block back when the kernel's VM has little above its target.
+
+Built and checked on the Mac only (the kernel links, the host tests pass). Not yet run on a phone.
+
 ## Remaining hardware qualification
 
 The connected v96 path compiles/links; only actual phone results establish
