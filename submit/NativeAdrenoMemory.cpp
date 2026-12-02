@@ -933,9 +933,10 @@ NativeAdrenoMemory::takeCached(size_t bytes,NativeAdrenoSystemPages *out)
 		size_t used=0;
 		text[0]=0;
 		for(const auto &size:sizes)if(size.bytes) {
-			/* with %zu a kernel printf prints the count of a pointer of the build: it is printed in MiB here */
-			used+=size_t(snprintf(text+used,sizeof text-used-1,"%s%llu MiB %u/%u/%u",used?", ":"",
-			    (unsigned long long)(size.bytes>>20),size.takes,size.hits,size.offers));
+			/* with %zu a kernel printf prints the count of a pointer of the build: it is printed in KiB here (in MiB every
+			 * size under a MiB printed 0 MiB, as on the first session of v274) */
+			used+=size_t(snprintf(text+used,sizeof text-used-1,"%s%llu KiB %u/%u/%u",used?", ":"",
+			    (unsigned long long)(size.bytes>>10),size.takes,size.hits,size.offers));
 			if(used>sizeof text-1)used=sizeof text-1;
 		}
 		IOLog("PONG GPU PAGE CACHE V274: takes=%u sizes: %s\n",seen.takes,text);
