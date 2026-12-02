@@ -31,6 +31,9 @@
 #ifndef NativeAdrenoCacheSlots
 #define NativeAdrenoCacheSlots 6
 #endif
+#ifndef NativeAdrenoCacheSizes
+#define NativeAdrenoCacheSizes 8
+#endif
 
 namespace NativeAdrenoPageCache {
 
@@ -46,11 +49,33 @@ static size_t held, limit;
 static uint64_t age, last_use;
 static Counts counts;
 
+/* v274 (Thor): the account of sizes.  On the first session of v273 the cache took 1536 and served 63 (the lines ended
+ * at the 24th, in the second minute): which sizes are asked for, served and offered is what the next tuning needs.
+ * The sizes of the latest asks, at most NativeAdrenoCacheSizes; a size not in the table takes the place of the one
+ * asked for least. */
+struct Size { size_t bytes; uint32_t takes, hits, offers; };
+static Size sizes[NativeAdrenoCacheSizes];
+
+/* The entry of `bytes` in the account of sizes (bytes never 0). */
+static inline Size &
+sized(size_t bytes)
+{
+	Size *empty = nullptr, *least = sizes;
+	for (unsigned i = 0; i < NativeAdrenoCacheSizes; ++i) {
+		if (sizes[i].bytes == bytes) return sizes[i];
+		if (!sizes[i].bytes && !empty) empty = &sizes[i];
+		if (sizes[i].takes < least->takes) least = &sizes[i];
+	}
+	if (empty) return *empty = Size{bytes, 0, 0, 0};
+	return *least = Size{bytes, 0, 0, 0};
+}
+
 /* Under the lock.  Every slot must be empty. */
 static inline void
 start(size_t limit_bytes, uint64_t age_ticks)
 {
 	for (unsigned i = 0; i < NativeAdrenoCacheSlots; ++i) times[i] = 0;
+	for (auto &size : sizes) size = Size{};
 	held = 0;
 	limit = limit_bytes;
 	age = age_ticks;
@@ -84,6 +109,8 @@ take(size_t bytes, NativeAdrenoCachePages &out)
 {
 	if (!bytes || !on()) return false;
 	++counts.takes;
+	Size &size = sized(bytes);
+	++size.takes;
 	for (unsigned i = 0; i < NativeAdrenoCacheSlots; ++i) {
 		if (NativeAdrenoCacheBytes(slots[i]) == bytes) {
 			out = slots[i];
@@ -91,6 +118,7 @@ take(size_t bytes, NativeAdrenoCachePages &out)
 			slots[i] = NativeAdrenoCachePages{};
 			times[i] = 0;
 			++counts.hits;
+			++size.hits;
 			last_use = NativeAdrenoCacheNow();
 			return true;
 		}
@@ -109,6 +137,7 @@ keep(size_t bytes, bool headroom, NativeAdrenoCachePages *gone, unsigned &gone_c
 	const uint64_t now = NativeAdrenoCacheNow();
 	gone_count = 0;
 	int oldest = -1;
+	if (bytes) ++sized(bytes).offers;     /* v274: asked for, whether or not it is kept */
 	for (unsigned i = 0; i < NativeAdrenoCacheSlots; ++i) {
 		const size_t there = NativeAdrenoCacheBytes(slots[i]);
 		if (!there) continue;

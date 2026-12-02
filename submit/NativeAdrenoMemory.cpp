@@ -741,7 +741,8 @@ namespace {
 constexpr size_t kPageCacheMostBytes=64u<<20;      /* the largest BO the render server asks for in a frame */
 constexpr unsigned kPageCacheAgeMs=8000;           /* a block nobody took for this long goes back to the kernel */
 constexpr unsigned kPageCacheSweepMs=2000;         /* how often the sweep looks */
-constexpr unsigned kPageCacheReport=64;            /* a line every so many takes, and at most 24 lines */
+constexpr unsigned kPageCacheReport=64;            /* a line every so many takes: at most 24 lines in the first minutes */
+constexpr unsigned kPageCacheLines=24, kPageCacheLater=4096, kPageCacheLaterLines=120;   /* v274: then one every 4096 takes, at most 120 more */
 IOSimpleLock *pageCacheLock=nullptr;
 thread_call_t pageCacheSweepCall=nullptr;
 uint64_t pageCacheAge=0;
@@ -907,7 +908,12 @@ NativeAdrenoMemory::takeCached(size_t bytes,NativeAdrenoSystemPages *out)
 		discardSystem(out);
 		had=false;
 	}
-	if(seen.takes && seen.takes%kPageCacheReport==0 && __atomic_load_n(&pageCacheReports,__ATOMIC_RELAXED)<24) {
+	/* v274: on the first session of v273 the lines ended at the 24th, in the second minute, and nothing was known of the
+	 * hours after: after the first 24 a line comes every 4096 takes (at most 120 more), with the account of sizes */
+	const unsigned lines=__atomic_load_n(&pageCacheReports,__ATOMIC_RELAXED);
+	const bool due=seen.takes&&(lines<kPageCacheLines?seen.takes%kPageCacheReport==0:
+	    (lines<kPageCacheLines+kPageCacheLaterLines&&seen.takes%kPageCacheLater==0));
+	if(due) {
 		__atomic_add_fetch(&pageCacheReports,1U,__ATOMIC_RELAXED);
 		uint64_t total=0,most=0;absolutetime_to_nanoseconds(pageCacheRefurbishTicks,&total);
 		absolutetime_to_nanoseconds(pageCacheRefurbishMost,&most);
@@ -918,6 +924,21 @@ NativeAdrenoMemory::takeCached(size_t bytes,NativeAdrenoSystemPages *out)
 		    __atomic_load_n(&pageCacheFailed,__ATOMIC_RELAXED),__atomic_load_n(&pageCacheKept,__ATOMIC_RELAXED),
 		    __atomic_load_n(&pageCacheGivenBack,__ATOMIC_RELAXED),__atomic_load_n(&pageCachePressure,__ATOMIC_RELAXED),
 		    (unsigned long long)(pageCacheRefurbished?total/pageCacheRefurbished/1000:0),(unsigned long long)(most/1000));
+		/* v274: which sizes are asked for, served and offered: bytes takes/hits/offers (the table is read under the lock) */
+		NativeAdrenoPageCache::Size sizes[NativeAdrenoCacheSizes];
+		IOSimpleLockLock(pageCacheLock);
+		for(unsigned i=0;i<NativeAdrenoCacheSizes;++i)sizes[i]=NativeAdrenoPageCache::sizes[i];
+		IOSimpleLockUnlock(pageCacheLock);
+		char text[NativeAdrenoCacheSizes*48+1];
+		size_t used=0;
+		text[0]=0;
+		for(const auto &size:sizes)if(size.bytes) {
+			/* with %zu a kernel printf prints the count of a pointer of the build: it is printed in MiB here */
+			used+=size_t(snprintf(text+used,sizeof text-used-1,"%s%llu MiB %u/%u/%u",used?", ":"",
+			    (unsigned long long)(size.bytes>>20),size.takes,size.hits,size.offers));
+			if(used>sizeof text-1)used=sizeof text-1;
+		}
+		IOLog("PONG GPU PAGE CACHE V274: takes=%u sizes: %s\n",seen.takes,text);
 	}
 	return had;
 }

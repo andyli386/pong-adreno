@@ -295,3 +295,11 @@ accelerator. No GMU-only success is reported as hardware acceleration.
 ## 许可
 
 逐文件 SPDX：`PongAdrenoCpProfile.h` 为 GPL-2.0-only（`LICENSE-GPL-2.0-only`）；`AdrenoFirmware.*`、`PongAdrenoClocks.*`、`PongAdrenoGmu.*`、`PongAdrenoHfi.*`、`PongAdrenoPlatform.cpp`、`PongAdrenoPower.*`、`PongAdrenoScanout.*`、`PongAdrenoSmmu.*`、`PongAdrenoZap.*`、`PongScanoutWire.h` 为 BSD-2-Clause-Patent（`LICENSE`）；其余为 MIT，派生自 AdrenoMetal / NativeMetal（Copyright (c) 2026 NativeMetal contributors）。
+
+## Thor v274: the page cache goes on reporting, with an account of sizes
+
+On the first session of v273 the cache of prepared pages reported 24 lines, all in the second minute (1536 takes, 63
+served), and nothing was known of the hours after. From v274 a line comes every 64 takes for the first 24, then every
+4096 takes (at most 120 more), and a second line follows each: `PONG GPU PAGE CACHE V274: takes=<n> sizes: <MiB>
+<takes>/<served>/<offered>, ...` for the eight sizes of the latest asks (`submit/NativeAdrenoPageCache.h`: a size not in
+the table takes the place of the one asked for least). That account is what the next tuning of the cache needs.
